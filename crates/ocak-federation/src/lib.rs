@@ -3,5 +3,5 @@
 pub mod bridges;
 pub mod oracle;
 
-pub use bridges::{hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
+pub use bridges::{free_bridge_port, hip_probe, HipProbe, LlamaBridgeHandle, ManagedLlamaBridge, MergenBridge, StrataBridge};
 pub use oracle::{cosine_similarity, eval_with_llama_oracle, OracleError};

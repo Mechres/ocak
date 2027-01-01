@@ -645,11 +645,27 @@ fn strip_generation_tags(source: &str) -> String {
 /// Runs template code on a thread with a very large stack (reserved, not used, memory). Templates come from the model
 /// file; the parser and nested values recurse without a limit, and a stack overflow would end the whole process.
 pub(crate) fn on_deep_stack<T: Send>(f: impl FnOnce() -> Result<T, String> + Send) -> Result<T, String> {
+    const SMALL: usize = 64 << 20;
+    let sizes = if cfg!(target_pointer_width = "64") {
+        [1 << 30, SMALL]
+    } else {
+        [SMALL; 2]
+    };
+    // Where address space is limited (`ulimit -v`, `vm.overcommit_memory=2`) there is no thread with the large stack.
+    let f = std::sync::Mutex::new(Some(f));
+    let run = || {
+        let f = f.lock().unwrap_or_else(|e| e.into_inner()).take().expect("runs once");
+        f()
+    };
     std::thread::scope(|s| {
-        std::thread::Builder::new()
-            .name("template".into())
-            .stack_size(if cfg!(target_pointer_width = "64") { 1 << 30 } else { 64 << 20 })
-            .spawn_scoped(s, f)
+        let spawn = |size| {
+            std::thread::Builder::new()
+                .name("template".into())
+                .stack_size(size)
+                .spawn_scoped(s, run)
+        };
+        spawn(sizes[0])
+            .or_else(|_| spawn(sizes[1]))
             .map_err(|e| format!("no thread for the chat template: {e}"))?
             .join()
             .map_err(|_| "the chat template failed".to_string())?

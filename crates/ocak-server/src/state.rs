@@ -62,6 +62,7 @@ pub struct AppState {
     pub(crate) active_max_ctx: AtomicU64,
     pub(crate) batcher: Arc<batch::BatchCoordinator>,
     pub(crate) bridges: Mutex<HashMap<String, LlamaBridgeHandle>>,
+    /// How many ports were tried for `llama-server` so far.
     pub(crate) next_bridge_port: AtomicU64,
     pub tokens_generated_total: AtomicU64,
     pub kv_radix_hits_total: AtomicU64,
@@ -832,7 +833,7 @@ impl AppState {
             active_max_ctx: AtomicU64::new(0),
             batcher: Arc::new(batch::BatchCoordinator::new()),
             bridges: Mutex::new(HashMap::new()),
-            next_bridge_port: AtomicU64::new(39100),
+            next_bridge_port: AtomicU64::new(0),
             tokens_generated_total: AtomicU64::new(0),
             kv_radix_hits_total: AtomicU64::new(0),
             prompt_tokens_total: AtomicU64::new(0),
@@ -1224,6 +1225,7 @@ impl AppState {
         let was_short = ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
         *guard = None;
         *self.active_meta.write().unwrap() = None;
+        *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);
         self.governor
             .blocking_lock()
@@ -1527,7 +1529,7 @@ impl AppState {
                 .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
                 .map(|c| c.path.as_path())
         });
-        let port = self.next_bridge_port.fetch_add(1, Ordering::Relaxed) as u16;
+        let port = ocak_federation::free_bridge_port(&self.next_bridge_port).ok_or("no free port for llama-server")?;
         let handle = self
             .llama_bridge
             .spawn_model(&entry.id, &entry.path, mmproj, &self.presets, port)

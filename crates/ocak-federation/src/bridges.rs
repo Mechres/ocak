@@ -1,7 +1,11 @@
 use ocak_gguf::preset::Presets;
 use serde::Serialize;
+use std::collections::VecDeque;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -118,7 +122,7 @@ impl ManagedLlamaBridge {
             .arg(model_path)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(mm) = mmproj_path {
             cmd.arg("--mmproj").arg(mm);
         }
@@ -152,11 +156,14 @@ impl ManagedLlamaBridge {
             port,
             child,
         };
+        let log = handle.child.stderr.take().map(follow_log).unwrap_or_default();
         let deadline = Instant::now() + Duration::from_secs(60);
         let addr = format!("127.0.0.1:{port}");
         while Instant::now() < deadline {
             if let Ok(Some(st)) = handle.child.try_wait() {
-                return Err(format!("llama-server exited early: {st}"));
+                // Its last words may still be on their way.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Err(format!("llama-server exited early: {st}{}", last_lines(&log)));
             }
             // Each probe is bounded: a server that accepts the connection but stalls `/health` would otherwise hold
             // one probe for the request idle timeout (300 s), far past the deadline.
@@ -166,8 +173,47 @@ impl ManagedLlamaBridge {
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        Err("llama-server health timeout".into())
+        Err(format!("llama-server health timeout{}", last_lines(&log)))
     }
+}
+
+/// Lines of the `llama-server` log that an error quotes.
+const LOG_LINES: usize = 12;
+type LogTail = Arc<Mutex<VecDeque<String>>>;
+
+/// Reads the log of a `llama-server` until it ends (a full pipe would block it): every line goes to our own log at debug
+/// level, the last ones are kept.
+fn follow_log(err: impl std::io::Read + Send + 'static) -> LogTail {
+    let tail = LogTail::default();
+    let kept = Arc::clone(&tail);
+    std::thread::spawn(move || {
+        let mut r = std::io::BufReader::new(err);
+        let mut raw = Vec::new();
+        while matches!(r.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+            raw.clear();
+            tracing::debug!(target: "llama_server", "{line}");
+            let mut t = kept.lock().unwrap_or_else(|e| e.into_inner());
+            if t.len() == LOG_LINES {
+                t.pop_front();
+            }
+            t.push_back(line);
+        }
+    });
+    tail
+}
+
+fn last_lines(log: &LogTail) -> String {
+    let t = log.lock().unwrap_or_else(|e| e.into_inner());
+    t.iter().map(|l| format!("\n  {l}")).collect()
+}
+
+/// The next port for a `llama-server`, from 39100 to 40099, that nothing else listens on.
+pub fn free_bridge_port(tried: &AtomicU64) -> Option<u16> {
+    const PORTS: u64 = 1000;
+    (0..PORTS)
+        .map(|_| 39100 + (tried.fetch_add(1, Ordering::Relaxed) % PORTS) as u16)
+        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
 }
 
 #[derive(Debug, Clone)]
@@ -573,6 +619,35 @@ mod tests {
             b"Wikipedia "
         );
         assert!(decode_chunked(b"5\r\nabc").is_err());
+    }
+    #[test]
+    fn bridge_ports_in_use_are_skipped() {
+        let tried = AtomicU64::new(500);
+        let first = free_bridge_port(&tried).unwrap();
+        let _taken = std::net::TcpListener::bind(("127.0.0.1", first));
+        tried.store(u64::from(first) - 39100, Ordering::Relaxed);
+        let next = free_bridge_port(&tried).unwrap();
+        assert!(next != first && (39100..40100).contains(&next));
+        tried.store(999, Ordering::Relaxed);
+        assert!((39100..40100).contains(&free_bridge_port(&tried).unwrap()));
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_llama_server_that_fails_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ocak-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("llama-server");
+        std::fs::write(&bin, "#!/bin/sh\necho 'error: out of memory' >&2\nexit 3\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let b = ManagedLlamaBridge {
+            bin_path: bin,
+            lib_dir: dir.clone(),
+        };
+        let r = b.spawn_model("m", Path::new("m.gguf"), None, &Presets::default(), 39099).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = r.err().unwrap();
+        assert!(e.contains("exited early") && e.contains("out of memory"), "{e}");
     }
     #[test]
     fn hip_probe_does_not_panic() {

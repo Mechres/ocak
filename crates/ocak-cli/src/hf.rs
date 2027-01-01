@@ -251,7 +251,7 @@ fn resolve(agent: &ureq::Agent, spec: &str, token: Option<&str>) -> Result<Vec<D
             chosen
                 .iter()
                 .map(|f| Download {
-                    url: format!("https://huggingface.co/{repo}/resolve/main/{}", f.path),
+                    url: ocak_server::hf_file_url(&repo, &f.path),
                     name: base_name(&f.path).to_string(),
                     size: f.size,
                     sha: f.sha256.clone(),
@@ -357,7 +357,7 @@ pub fn pull_drafter(spec: &str, model: &Path, dest_dir: &Path, token: Option<Str
         return Ok(());
     }
     let dl = Download {
-        url: format!("https://huggingface.co/{repo}/resolve/main/{}", f.path),
+        url: ocak_server::hf_file_url(&repo, &f.path),
         name: base_name(&f.path).to_string(),
         size: f.size,
         sha: f.sha256.clone(),

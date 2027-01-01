@@ -2437,3 +2437,26 @@ async fn requests_are_read_the_way_clients_write_them() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn the_web_page_cannot_be_framed_by_other_sites() {
+    for (allow_remote_host, framed) in [(false, false), (true, true)] {
+        let st = AppState::new(ServerConfig {
+            allow_remote_host,
+            ..Default::default()
+        });
+        let r = crate::routes::ui_page(axum::extract::State(st)).await;
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers().contains_key("x-frame-options"), !framed);
+        assert_eq!(r.headers().contains_key("content-security-policy"), !framed);
+        assert!(r.headers()["content-type"].to_str().unwrap().starts_with("text/html"));
+    }
+}
+
+#[test]
+fn download_addresses_are_encoded() {
+    assert_eq!(
+        crate::hf_file_url("a/b", "sub dir/x #1+50%.gguf"),
+        "https://huggingface.co/a/b/resolve/main/sub%20dir/x%20%231%2B50%25.gguf"
+    );
+}

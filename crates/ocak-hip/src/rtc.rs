@@ -192,9 +192,10 @@ impl Hiprtc {
     pub fn compile_fresh(&self, source: &str, unit_name: &str, gfx_arch: &str, extra_opts: &[&str]) -> Result<Vec<u8>, HipError> {
         validate_gfx_arch(gfx_arch)?;
         let key = cache_key(self.version, &self.build_id, gfx_arch, unit_name, extra_opts, source);
-        let path = cache_dir().join(format!("{gfx_arch}_{key}.hsaco"));
         let hsaco = self.compile_to_hsaco(source, unit_name, gfx_arch, extra_opts)?;
-        let _ = write_cache_file(&path, &hsaco);
+        if let Some(dir) = cache_dir() {
+            let _ = write_cache_file(&dir.join(format!("{gfx_arch}_{key}.hsaco")), &hsaco);
+        }
         Ok(hsaco)
     }
 
@@ -204,16 +205,15 @@ impl Hiprtc {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
         let key = cache_key(self.version, &self.build_id, gfx_arch, unit_name, extra_opts, source);
-        let path = cache_dir().join(format!("{gfx_arch}_{key}.hsaco"));
-
-        if !cache_disabled {
-            if let Some(bytes) = read_cache_file(&path) {
-                return Ok(bytes);
-            }
+        let path = cache_dir()
+            .filter(|_| !cache_disabled)
+            .map(|d| d.join(format!("{gfx_arch}_{key}.hsaco")));
+        if let Some(bytes) = path.as_deref().and_then(read_cache_file) {
+            return Ok(bytes);
         }
 
         let hsaco = self.compile_to_hsaco(source, unit_name, gfx_arch, extra_opts)?;
-        if !cache_disabled {
+        if let Some(path) = path {
             let _ = write_cache_file(&path, &hsaco);
         }
         Ok(hsaco)
@@ -320,16 +320,19 @@ pub(crate) fn cache_key(ver: (i32, i32), build_id: &str, gfx_arch: &str, unit_na
     hex
 }
 
-fn cache_dir() -> PathBuf {
+/// Where compiled kernels are kept, `None` without a directory of the user's own: in a shared `/tmp` another user could
+/// leave a file for us to run.
+fn cache_dir() -> Option<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("ocak").join("hip");
+            return Some(PathBuf::from(xdg).join("ocak").join("hip"));
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("ocak").join("hip");
+            return Some(PathBuf::from(home).join(".cache").join("ocak").join("hip"));
         }
     }
-    std::env::temp_dir().join("ocak-hip-cache")
+    // The temporary directory of Windows belongs to the user.
+    cfg!(windows).then(|| std::env::temp_dir().join("ocak-hip-cache"))
 }

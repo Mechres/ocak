@@ -18,6 +18,7 @@ mod video;
 mod vision;
 mod vision_cache;
 mod voice;
+pub use hf::file_url as hf_file_url;
 
 use axum::middleware::{self};
 use axum::routing::{get, post};

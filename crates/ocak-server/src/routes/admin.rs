@@ -1,7 +1,7 @@
 //! Web UI, health, status / events, model load / sleep, metrics and model list.
 use crate::*;
 use axum::extract::{Path as AxPath, State};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
@@ -14,8 +14,17 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-pub(crate) async fn ui_page() -> Html<&'static str> {
-    Html(include_str!("../ui.html"))
+pub(crate) async fn ui_page(State(st): State<Arc<AppState>>) -> Response {
+    let mut r = Html(include_str!("../ui.html")).into_response();
+    let h = r.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    // Another site must not show the page in a frame and lead clicks to its buttons. A server opened to other hosts may
+    // be part of a dashboard on purpose.
+    if !st.cfg.allow_remote_host {
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'self'"));
+        h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    }
+    r
 }
 
 pub(crate) async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -197,8 +206,9 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     let parts = files.len();
     // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
     // never a folder that still holds files: remove_dir fails on those).
-    let folder = entry.path.parent().filter(|p| !st.cfg.models_dirs.iter().any(|d| d == p));
-    let folder = folder.map(std::path::Path::to_path_buf);
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).ok();
+    let folder = entry.path.parent().and_then(real);
+    let folder = folder.filter(|p| !st.cfg.models_dirs.iter().any(|d| real(d).as_ref() == Some(p)));
     // Freeing the blocks of a file of many GB can take a while: not on an async worker.
     let removed = tokio::task::spawn_blocking(move || {
         // A symlink is removed itself, never its target. A part already gone does not stop the others going.

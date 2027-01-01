@@ -20,87 +20,99 @@ fn multipart_delimiter(body: &[u8]) -> Option<&[u8]> {
     (end > 2 && end < 200).then(|| &body[..end])
 }
 
-/// Value of a simple text field `name` in a multipart/form-data body. Only part headers are
-/// matched, so a file's bytes can never be mistaken for a field.
-pub(crate) fn multipart_field(body: &[u8], name: &str) -> Option<String> {
-    let delim = multipart_delimiter(body)?;
+/// One part of a multipart body: the value of its `Content-Disposition` header and the range of its data.
+struct Part {
+    disposition: String,
+    data: std::ops::Range<usize>,
+}
+
+impl Part {
+    fn is_file(&self) -> bool {
+        self.disposition.to_ascii_lowercase().contains("filename=")
+    }
+    fn is_named(&self, name: &str) -> bool {
+        let want = format!("name=\"{name}\"");
+        self.disposition.split(';').any(|p| p.trim().eq_ignore_ascii_case(&want))
+    }
+}
+
+/// The parts of a multipart/form-data body, empty when it is none. Headers are only looked for between delimiters, so a
+/// file's bytes can never be mistaken for a field. Reads the whole body: not for an async worker.
+fn multipart_parts(body: &[u8]) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let Some(delim) = multipart_delimiter(body) else {
+        return parts;
+    };
     let mut sep = b"\r\n".to_vec();
     sep.extend_from_slice(delim);
     let mut pos = delim.len();
-    loop {
-        // After a delimiter: "--" ends the body, CRLF starts a part.
-        let rest = body.get(pos..)?;
-        if !rest.starts_with(b"\r\n") {
-            return None;
-        }
-        let part = &rest[2..];
-        let hdr_end = part.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let headers = String::from_utf8_lossy(&part[..hdr_end]);
-        let data = &part[hdr_end + 4..];
-        let end = data.windows(sep.len()).position(|w| w == sep.as_slice())?;
-        let is_field = headers.lines().any(|l| {
-            let l = l.to_ascii_lowercase();
-            l.starts_with("content-disposition:")
-                && !l.contains("filename=")
-                && l.split(';').any(|p| p.trim() == format!("name=\"{}\"", name.to_ascii_lowercase()))
+    // After a delimiter: "--" ends the body, CRLF starts a part.
+    while body[pos..].starts_with(b"\r\n") {
+        let Some(hdr_end) = body[pos + 2..].windows(4).position(|w| w == b"\r\n\r\n") else {
+            break;
+        };
+        let headers = String::from_utf8_lossy(&body[pos + 2..pos + 2 + hdr_end]);
+        let start = pos + 2 + hdr_end + 4;
+        let Some(len) = body[start..].windows(sep.len()).position(|w| w == sep.as_slice()) else {
+            break;
+        };
+        let is_disposition = |l: &&str| l.to_ascii_lowercase().starts_with("content-disposition:");
+        parts.push(Part {
+            disposition: headers.lines().find(is_disposition).unwrap_or_default().to_string(),
+            data: start..start + len,
         });
-        if is_field {
-            let v = std::str::from_utf8(&data[..end]).ok()?.trim();
-            return (!v.is_empty() && v.len() < 256).then(|| v.to_string());
+        pos = start + len + sep.len();
+    }
+    parts
+}
+
+/// Value of the simple text field `name`.
+fn text_field(body: &[u8], parts: &[Part], name: &str) -> Option<String> {
+    let p = parts.iter().find(|p| !p.is_file() && p.is_named(name))?;
+    let v = std::str::from_utf8(&body[p.data.clone()]).ok()?.trim();
+    (!v.is_empty() && v.len() < 256).then(|| v.to_string())
+}
+
+/// What a transcription request carries.
+struct Upload {
+    model: Option<String>,
+    language: Option<String>,
+    format: Option<String>,
+    /// The audio and the extension of its file name.
+    audio: Option<(std::ops::Range<usize>, Option<String>)>,
+}
+
+impl Upload {
+    fn read(body: &[u8]) -> Self {
+        let parts = multipart_parts(body);
+        let text = |name| text_field(body, &parts, name);
+        Self {
+            model: text("model"),
+            language: text("language"),
+            format: text("response_format"),
+            audio: uploaded_audio(body, &parts),
         }
-        pos = (data.as_ptr() as usize - body.as_ptr() as usize) + end + sep.len();
     }
 }
 
-/// The uploaded file of a multipart body: its byte range and the extension of its `filename`. The part named `file` is
-/// preferred, also without a `filename`; otherwise the first part that has one.
-fn multipart_file(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
-    let delim = multipart_delimiter(body)?;
-    let mut sep = b"\r\n".to_vec();
-    sep.extend_from_slice(delim);
-    let mut pos = delim.len();
-    let mut first_file = None;
-    loop {
-        let rest = body.get(pos..)?;
-        if !rest.starts_with(b"\r\n") {
-            break;
-        }
-        let part = &rest[2..];
-        let Some(hdr_end) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
-            break;
-        };
-        let headers = String::from_utf8_lossy(&part[..hdr_end]).into_owned();
-        let data_start = pos + 2 + hdr_end + 4;
-        let Some(len) = body[data_start..].windows(sep.len()).position(|w| w == sep.as_slice()) else {
-            break;
-        };
-        let disp = headers.lines().find(|l| l.to_ascii_lowercase().starts_with("content-disposition:"));
-        let low = disp.unwrap_or_default().to_ascii_lowercase();
-        let is_file = low.split(';').any(|p| p.trim() == "name=\"file\"");
-        if is_file || low.contains("filename=") {
-            let ext = low
-                .split("filename=")
-                .nth(1)
-                .map(|f| f.trim_start_matches('"').split(['"', ';']).next().unwrap_or(""))
-                .and_then(|f| f.rsplit_once('.').map(|(_, e)| e.trim().to_string()))
-                .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
-            let found = (data_start..data_start + len, ext);
-            if is_file {
-                return Some(found);
-            }
-            first_file.get_or_insert(found);
-        }
-        pos = data_start + len + sep.len();
+/// The audio of a transcription request: the uploaded file of a multipart body, otherwise the whole body. The part named
+/// `file` is preferred, also without a `filename`; otherwise the first part that has one.
+fn uploaded_audio(body: &[u8], parts: &[Part]) -> Option<(std::ops::Range<usize>, Option<String>)> {
+    if multipart_delimiter(body).is_none() {
+        return (!body.is_empty()).then_some((0..body.len(), None));
     }
-    first_file
-}
-
-/// The audio of a transcription request: the uploaded file of a multipart body, otherwise the whole body.
-fn uploaded_audio(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
-    if multipart_delimiter(body).is_some() {
-        return multipart_file(body);
-    }
-    (!body.is_empty()).then_some((0..body.len(), None))
+    let p = parts
+        .iter()
+        .find(|p| p.is_named("file"))
+        .or_else(|| parts.iter().find(|p| p.is_file()))?;
+    let low = p.disposition.to_ascii_lowercase();
+    let ext = low
+        .split("filename=")
+        .nth(1)
+        .map(|f| f.trim_start_matches('"').split(['"', ';']).next().unwrap_or(""))
+        .and_then(|f| f.rsplit_once('.').map(|(_, e)| e.trim().to_string()))
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    Some((p.data.clone(), ext))
 }
 
 /// `HH:MM:SS,mmm` (SRT) or `HH:MM:SS.mmm` (WebVTT).
@@ -147,7 +159,12 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: 
     st.requests_total.fetch_add(1, Ordering::Relaxed);
     // The multipart `model` field picks the model; otherwise any speech model in the catalog. OpenAI's own names
     // (`whisper-1`, `gpt-4o-transcribe`) mean "the speech model" too.
-    let requested = multipart_field(&body, "model");
+    let raw = body.clone();
+    let upload = match tokio::task::spawn_blocking(move || Upload::read(&raw)).await {
+        Ok(u) => u,
+        Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let requested = upload.model;
     let any_whisper = requested.as_deref().is_some_and(|m| m.to_ascii_lowercase().contains("whisper"));
     let entry = requested.as_deref().and_then(|m| st.find_model(m)).or_else(|| {
         let catalog = st.catalog();
@@ -165,8 +182,8 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: 
     if !entry.is_speech() {
         return oai_error(StatusCode::BAD_REQUEST, format!("`{}` is not a speech-recognition model", entry.id));
     }
-    let language = multipart_field(&body, "language");
-    let format = multipart_field(&body, "response_format").unwrap_or_else(|| "json".into());
+    let language = upload.language;
+    let format = upload.format.unwrap_or_else(|| "json".into());
     if !matches!(format.as_str(), "json" | "text" | "verbose_json" | "srt" | "vtt") {
         return oai_error(
             StatusCode::BAD_REQUEST,
@@ -177,12 +194,11 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: 
     let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
     // Decode the audio before loading an ASR model: a damaged upload must be a 400 without
     // loading (and evicting) a model.
-    let Some((range, ext_hint)) = uploaded_audio(&body) else {
+    let Some((range, ext_hint)) = upload.audio else {
         return oai_error(StatusCode::BAD_REQUEST, "no audio file in the request");
     };
-    let audio_bytes = body[range].to_vec();
     let samples = match tokio::task::spawn_blocking(move || {
-        ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
+        ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&body[range], ext_hint.as_deref())
     })
     .await
     {
@@ -234,6 +250,13 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn multipart_field(body: &[u8], name: &str) -> Option<String> {
+        text_field(body, &multipart_parts(body), name)
+    }
+    fn uploaded(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
+        uploaded_audio(body, &multipart_parts(body))
+    }
 
     fn body(model_after_file: bool) -> Vec<u8> {
         let mut b = Vec::new();
@@ -294,22 +317,22 @@ mod tests {
 
     #[test]
     fn multipart_file_finds_the_upload_and_its_extension() {
-        let (r, ext) = multipart_file(&body(false)).unwrap();
+        let (r, ext) = uploaded(&body(false)).unwrap();
         let b = body(false);
         assert!(b[r.clone()].starts_with(b"RIFF") && b[r].ends_with(b"evil"));
         assert_eq!(ext.as_deref(), Some("wav"));
         // The model field after the file, and a binary file with a dotted name and a second, unnamed-`file` part first.
-        assert!(multipart_file(&body(true)).is_some());
+        assert!(uploaded(&body(true)).is_some());
         let mut m = Vec::new();
         m.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"other\"; filename=\"x.txt\"\r\n\r\nno\r\n");
         m.extend_from_slice(b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"Voice Note.v2.M4A\"\r\n\r\n");
         m.extend_from_slice(&[0, 0, 0, 0x20, b'f', b't', b'y', b'p', 0xFF, 0xFE]);
         m.extend_from_slice(b"\r\n--B--\r\n");
-        let (r, ext) = multipart_file(&m).unwrap();
+        let (r, ext) = uploaded(&m).unwrap();
         assert_eq!(&m[r], &[0, 0, 0, 0x20, b'f', b't', b'y', b'p', 0xFF, 0xFE]);
         assert_eq!(ext.as_deref(), Some("m4a"));
-        assert!(multipart_file(b"not multipart").is_none());
-        assert!(multipart_file(b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B--\r\n").is_none());
+        assert!(multipart_parts(b"not multipart").is_empty());
+        assert!(uploaded(b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nx\r\n--B--\r\n").is_none());
     }
 
     /// `(Content-Disposition parameters, data)` of each part -> the audio found and its extension.
@@ -321,7 +344,7 @@ mod tests {
             b.extend_from_slice(b"\r\n");
         }
         b.extend_from_slice(b"--B--\r\n");
-        uploaded_audio(&b).map(|(r, ext)| (b[r].to_vec(), ext))
+        uploaded(&b).map(|(r, ext)| (b[r].to_vec(), ext))
     }
 
     const MODEL: (&str, &[u8]) = ("name=\"model\"", b"asr-1");
@@ -350,8 +373,8 @@ mod tests {
     fn a_wav_header_inside_another_format_does_not_cut_it() {
         let mp3 = b"ID3 RIFF\0\0\0\0WAVE tag";
         assert_eq!(audio_of(&[("name=\"file\"; filename=\"a.mp3\"", mp3)]).unwrap().0, mp3);
-        assert_eq!(uploaded_audio(mp3), Some((0..mp3.len(), None)));
-        assert_eq!(uploaded_audio(b""), None);
+        assert_eq!(uploaded(mp3), Some((0..mp3.len(), None)));
+        assert_eq!(uploaded(b""), None);
     }
 
     #[test]

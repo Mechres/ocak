@@ -73,6 +73,14 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// Download address of a file in a repository.
+pub fn file_url(repo: &str, path: &str) -> String {
+    format!(
+        "{HF}/{repo}/resolve/main/{}",
+        path.split('/').map(enc).collect::<Vec<_>>().join("/")
+    )
+}
+
 /// GGUF repositories matching `q` (all GGUF repositories when empty), most downloaded first by default.
 pub(crate) fn search(q: &str, sort: &str) -> Result<Value, String> {
     let sort = match sort {
@@ -358,10 +366,7 @@ fn model_stem(path: &str) -> String {
 fn header(parts: &[(String, u64, Option<String>)], repo: &str) -> Result<ocak_gguf::GgufFile, String> {
     let mut out = Vec::new();
     for (path, size, _) in parts {
-        let url = format!(
-            "{HF}/{repo}/resolve/main/{}",
-            path.split('/').map(enc).collect::<Vec<_>>().join("/")
-        );
+        let url = file_url(repo, path);
         let mut resp = get(&url, Some(Duration::from_secs(60)))?;
         let name = path.rsplit('/').next().unwrap_or(path);
         // Dropping the response closes the connection: only the header is transferred.
@@ -702,11 +707,7 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
         }
     }
     job.done.store(base + have, Ordering::Relaxed);
-    let url = format!(
-        "{HF}/{}/resolve/main/{}",
-        job.repo,
-        f.path.split('/').map(enc).collect::<Vec<_>>().join("/")
-    );
+    let url = file_url(&job.repo, &f.path);
     if have < f.size {
         let mut req = agent(None).get(&url);
         if let Some(t) = token() {

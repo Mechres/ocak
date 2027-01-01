@@ -23,6 +23,21 @@ pub struct PrismHadamardConfig {
     pub gdn_v_grouped: bool,
 }
 
+/// The sign vectors of `prism.hadamard.sign_values`, one after the other, by width.
+fn split_signs(widths: &[i64], values: &[i64]) -> Result<HashMap<usize, Vec<f32>>, EngineError> {
+    let mut rest = values;
+    let mut signs = HashMap::new();
+    for &w in widths {
+        let (head, tail) = usize::try_from(w)
+            .ok()
+            .and_then(|w| rest.split_at_checked(w))
+            .ok_or_else(|| EngineError::Unsupported("prism.hadamard.sign_values truncated".into()))?;
+        signs.insert(head.len(), head.iter().map(|&v| if v < 0 { -1.0 } else { 1.0 }).collect());
+        rest = tail;
+    }
+    Ok(signs)
+}
+
 impl PrismHadamardConfig {
     pub fn from_gguf(g: &GgufFile) -> Result<Option<Self>, EngineError> {
         let Some(ver) = g.get_u64("prism.hadamard.version") else {
@@ -52,16 +67,7 @@ impl PrismHadamardConfig {
             let values = g
                 .ints("prism.hadamard.sign_values")
                 .ok_or_else(|| EngineError::Unsupported("missing prism.hadamard.sign_values".into()))?;
-            let mut off = 0usize;
-            for &w in widths {
-                let w = w as usize;
-                if off + w > values.len() {
-                    return Err(EngineError::Unsupported("prism.hadamard.sign_values truncated".into()));
-                }
-                let vec: Vec<f32> = values[off..off + w].iter().map(|&v| if v < 0 { -1.0 } else { 1.0 }).collect();
-                signs.insert(w, vec);
-                off += w;
-            }
+            signs = split_signs(widths, values)?;
         } else if sign_mode != "identity" {
             return Err(EngineError::Unsupported(format!("prism.hadamard.sign_mode={sign_mode}")));
         }
@@ -1246,4 +1252,18 @@ pub(crate) fn router_bias_name(g: &GgufFile, i: usize) -> Option<String> {
         .iter()
         .map(|n| format!("blk.{i}.{n}"))
         .find(|n| g.tensor(n).is_some())
+}
+
+#[cfg(test)]
+mod sign_tests {
+    use super::split_signs;
+
+    #[test]
+    fn sign_widths_from_the_file_are_checked() {
+        let signs = split_signs(&[2, 3], &[1, -1, -1, 1, 1]).unwrap();
+        assert_eq!((&signs[&2], &signs[&3]), (&vec![1.0, -1.0], &vec![-1.0, 1.0, 1.0]));
+        for widths in [&[2, -1][..], &[-1], &[2, 4], &[1, i64::MIN], &[1, i64::MAX]] {
+            assert!(split_signs(widths, &[1; 5]).is_err(), "{widths:?}");
+        }
+    }
 }
