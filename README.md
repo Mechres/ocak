@@ -6,10 +6,10 @@ CUDA, ROCm or llama.cpp needed to build or run — with an optional **HIP** back
 CPU fallback. It serves OpenAI- and Anthropic-compatible APIs, so tools like the OpenAI SDKs,
 Open WebUI or Claude Code can use local models directly.
 
-It runs on ordinary graphics cards from AMD, NVIDIA and Intel, on Linux and Windows: tested on AMD RDNA2,
-RDNA3 and RDNA4 (RX 6700 XT, 6900 XT, 7600 XT, 9060 XT), NVIDIA (GTX 750 Ti, RTX 3080 Ti, RTX 5060) and
-Intel Iris Xe. It runs models from 0.6B to 95B parameters, including Mixture-of-Experts models larger than
-the card's VRAM.
+It runs on ordinary graphics cards from AMD, NVIDIA and Intel, on Linux and Windows: tested on AMD RDNA1,
+RDNA2, RDNA3 and RDNA4 (RX 5500 XT, RX 6700 XT, 6900 XT, 7600 XT, 9060 XT), NVIDIA (GTX 750 Ti, RTX 3080 Ti,
+RTX 5060) and Intel Iris Xe. It runs models from 0.6B to 95B parameters, including Mixture-of-Experts models
+larger than the card's VRAM.
 
 ## Demo
 
@@ -229,7 +229,10 @@ Windows builds target the **Vulkan** and **CPU** backends. Verified on Windows 1
 with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; server, web UI,
 chat and streaming work), **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
 with dynamic VRAM budgeting), and community-tested **AMD Radeon RX 6900 XT 16 GB** (RDNA2,
-Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context). Prebuilt `.zip` files are attached to GitHub Releases; to build
+Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context) and **AMD Radeon
+RX 5500 XT 8 GB** (RDNA1, `gfx1012`: Vulkan 1.4, greedy output bit-identical to the CPU reference
+on three small models, `count-test` passes with every `OCAK_KV_QUANT` layout; the experimental
+Windows HIP path loads on `gfx1012` too, see docs/BENCHMARKS.md). Prebuilt `.zip` files are attached to GitHub Releases; to build
 from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`) and
 run `cargo build --release`.
 

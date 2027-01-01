@@ -148,6 +148,40 @@ initial native HIP executor after this snapshot; see issue #12 for status).
 Vulkan is faster for most models and remains the default; HIP is faster for short prompts on some
 dense models (and for `MiniCPM5-15B-A2.5B` when Vulkan spills experts).
 
+## RX 5500 XT 8 GB (RDNA 1, community)
+
+Hardware: Radeon RX 5500 XT 8 GB (RDNA 1, `gfx1012`, 22 CUs, PCIe 3.0 x8), Windows 11, AMD
+Adrenalin 26.7.1 (proprietary driver, Vulkan 1.4.315), ocak v0.22.1 prebuilt Windows build,
+measured 2027-01-01 (idle GPU, one model per process, median of three warm runs).
+
+```bash
+ocak bench --prompt-tokens 512 --decode-tokens 64
+```
+
+| Model | Architecture | Size | Prefill (tok/s) | Decode (tok/s) | MTP |
+| :--- | :--- | ---: | ---: | ---: | :---: |
+| Gemma 3 1B Q4_K_M | `gemma3` | 0.75 GiB | 1999 | 93 | |
+| Qwen3-1.7B Q4_K_M | `qwen3` | 1.03 GiB | 1032 | 81 | |
+| Qwen3-4B Q4_K_M | `qwen3` | 2.33 GiB | 459 | 40 | |
+
+For comparison, the same models and quantizations on the RX 6700 XT (rows above): 5374 / 261,
+4720 / 237 and 2250 / 113.
+
+`OCAK_QMM_ACC=auto` (asked for in the v0.22.1 release notes, AMD Windows driver): alternating
+A/B pairs give ~+8% prefill on the two smaller models (Gemma 3 1B 1899 -> 2046, Qwen3-1.7B
+1013 -> 1095) and no change on Qwen3-4B (470 -> 468); decode unchanged. Load takes longer the
+first time (extra shader builds), then the pipeline cache catches up.
+
+Correctness on this card (prebuilt v0.22.1): `ocak count-test --backend vk` passes on all three
+models with every `OCAK_KV_QUANT` layout (`q8`, `k8v4`, `q4`, `hq4`, `hk8v4`, `hk4v2`);
+48-token greedy `ocak run` output is bit-identical between Vulkan and the CPU backend on 5 of 8
+prompts (the rest diverge at near-ties); `ocak kv-probe` Vulkan against CPU on a 106-token text:
+cosine 0.9998 / 0.9998 / 0.9719 / 0.9997 over the 25/50/75/100% prefixes, top-1 the same at all
+four. The experimental Windows HIP path loads on `gfx1012` too (`ocak hw` reports the ROCm DLLs
+without any `OCAK_HIP_DIR` setup): Qwen3-1.7B decodes at ~39 tok/s, and greedy text matches the
+CPU backend up to near-ties — but `ocak kv-probe --backend hip` intermittently returns NaN
+logits on this card (reproduced twice, a different prefix each time), filed separately.
+
 ## Compared with llama.cpp
 
 The current, reproducible comparison (both commit ids, method, more models, speculative decoding,
