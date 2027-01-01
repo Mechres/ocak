@@ -1206,3 +1206,86 @@ so those weights fell back to the scalar `qmv_id_any` / `qmm_grouped_any` path (
   (VGPR stayed 86 before the x-prefetch removal); grid-z budget 65536/131072 (worse than 32768);
   `grid.z = 1` (skewed expert counts serialize tiles; IQ4 XS +21%); dropping MIN_X2 x prefetch
   (VGPR 88, +11%).
+
+## Post-merge optimizations (2027-01-01, `qwen4-hip` on `f8b7d8e`)
+
+PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `origin/master`
+`f8b7d8e` and the following five commits are on top of it (not pushed at the time of writing).
+
+### `c2b045c` Q4_K 64-column grouped tile
+
+- New `DEFINE_QMMG_MIN_X2_W64` / `qmmg_q4_k_w64` (`crates/ocak-hip/src/moe_ops.rs`): 64-row x
+  64-column tile, 4 columns per thread (the Vulkan grouped Q4_K layout); one weight tile feeds twice
+  the columns, halving weight loads, unpack and shared stores per output. Keeps the X2 two-kblock
+  prefetch and the same per-output summation order (bitwise vs single-block `qmmg_q4_k`).
+  `OCAK_HIP_QMMG_Q4K_W64=0` restores `qmmg_q4_k_x2`; grid.z uses the 64-column tile count.
+- **Measured (IQ4 6200 event kernel profile)**: `qmmg_q4_k_x2` 441.5 -> `qmmg_q4_k_w64`
+  **397.4 ms** (-10.0%), kernel total 4349.9 -> **4300.5 ms** (-49.4 ms); gap to VK `qmmqg_q4_k`
+  (370.4 ms) is now ~27 ms (1.07x). 3-run IQ4 6200 kernel total 4276.8 ms (4283.5 / 4276.8 /
+  4276.8), `qmmg_q4_k_w64` 396.8 ms all three.
+
+### `f7e1245` Sparse attention 8-heads-per-warp
+
+- New `qwen4_attn_sparse_split_gqa8_f32` (`moe_ops.rs`): 32-thread block, one warp owns all 8 query
+  heads of a KV group, so each K/V row is decoded once per KV group; writes the same per-(head,
+  split) partials for `qwen4_attn_merge`. Default on; `OCAK_QWEN4_SPARSE_ATTN_GQA8=0` restores GQA4
+  and `OCAK_QWEN4_SPARSE_ATTN_OLD=1` restores the old shared kernel. Bitwise identical to GQA4
+  (`hip_qwen4_attn_sparse_gqa4_matches_split` asserts bit equality plus tolerance vs old, f32 + Q8).
+- **Measured (kernel profile, 660 calls)**: IQ4 6200 sparse 567.6 -> **541.8 ms** (-4.5%), total
+  4394.4 -> 4262.7; IQ3 6200 sparse 560.0 -> **535.6 ms**, total 4575.7 -> 4541.2. 3-run medians:
+  IQ4 sparse 542.1 ms / total 4276.8; IQ3 sparse 535.6 ms / total 4545.9.
+- **Wall (defaults, noisy host)**: IQ3 512/128 prefill ~1246 tok/s, decode ~88 tok/s, MTP 74/74;
+  IQ3 6200 prefill 1237.7 tok/s; IQ4 6200 prefill median 1183.7 tok/s over 9 runs (range 675-1244,
+  page-cache outliers); IQ4 512 short prefill noisy, MTP 74/74 every run. Direct A/B IQ4 512:
+  1183.6/84.8 (GQA8 on) vs 1169.9/76.0 tok/s (GQA4) - no decode regression.
+- **Parity/MTP**: IQ3 + IQ4 `qwen4_hip_parity` `PARITY OK`; IQ3 `qwen4_hip_mtp_check`
+  `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`.
+- **Negative result (reverted)**: storing GQA8 query vectors in shared memory (`gqa8s`) did not cut
+  VGPR - the compiler hoisted the loads back (177 VGPR unchanged), and volatile loads raised it to
+  241. GQA8 177 VGPR = 1 warp/SIMD (4/CU); GQA4 108 = 2 warps/SIMD.
+
+### `763c7db` Graphed decode event profiling
+
+- `HipGraphExec::launch` now records start/end GPU events from the shared event pool under
+  `OCAK_HIP_PROFILE_EVENTS=1` instead of host `Instant` plus a stream sync per replay. Queue stays
+  full; graphed decode per-label spread drops from ~10-13% to <0.1% (IQ4 512/128: verify_batch2
+  621.5-622.0 ms, verify_batch3 549.2-550.0 ms, draft 117.8-117.9 ms). Do not flush pending events
+  at atexit (TLS AccessError abort); stream sync flushes them.
+
+### `3416eac` Q6_K batch-2/3 subwarps
+
+- `DEFINE_QMVB_S16_SUBWARP` + `qmv2/qmv3_q6_k_sw8` (k<=256) / `_sw16` (k<=512) in `kernels.rs`:
+  packs 4/2 rows per warp instead of leaving 24/16 lanes idle. Same block order and shuffle tree
+  (bitwise; `hip_qmv_q6_k_batch_matches_single_bitwise` extended with k=256/512 shapes);
+  `OCAK_HIP_QMV_BATCH_SW=0` restores the full-warp kernels.
+- **Measured (graphed IQ4 512/128 A/B)**: verify_batch2 622.1/622.3 -> **613.5/614.7 ms**;
+  verify_batch3 551.4/550.9 -> **540.3/541.9 ms** (~-18 ms verify, -1.5%); draft unchanged.
+- A Q8_0 batch subwarp was tried and dropped (graphed A/B neutral; eager shared-down k=512 shows
+  ~74 us/call even full-warp - tiny-kernel eager timings are host/dispatch-inflated).
+
+### `e10eca4` Indexed Q4_K k=512 subwarp
+
+- `qmvid_q8_q4_k_sw16` in `moe_ops.rs` packs 2 rows per warp with 16-lane subwarps (the full-warp
+  kernel left lanes 16..31 idle at kblocks=16); same per-lane block order and shuffle tree. Bitwise
+  (`hip_qmvid_row_packed_matches_legacy_bitwise` extended with Q4K k=512/2048);
+  `OCAK_HIP_QMVID_Q4K_SW=0` restores the full-warp kernel.
+- **Measured (graphed IQ4 512/128 A/B)**: verify_batch2 613.3/612.4 -> **601.9/600.8 ms**
+  (-11.5 ms); verify_batch3 540.1/539.7 -> **526.5/527.8 ms** (-12.7 ms); verify total ~1153 ->
+  **1128.6 ms** (-24 ms, -2.1%).
+
+### Verification and current status
+
+- Gates at `e10eca4`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 65 passed /
+  9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored; parity IQ3 + IQ4 `PARITY OK`; IQ3 MTP
+  check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. (Default rustc 1.101 clippy has new lints in
+  unrelated crates; keep CI gates on 1.97.0.)
+- **Decode verify gap**: ~1129 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
+  sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
+  (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
+  (`ssm_out` 8.9 MB near bandwidth ceiling; small matrices latency-bound), `qmvid_q8_iq4_xs_b32`
+  217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms, `qmv1_q6_k` output head
+  86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation), q6_k hc_up 157 -> 60 ms
+  with `3416eac`. No dedup port, no row-tiled dense qmv.
+- **Next targets**: push/open PR; sparse remainder 542 vs VK 461 ms (blocked on VGPR for a
+  multi-warp block layout); decode verify large matvecs already near VRAM bandwidth; DeltaNet
+  ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
