@@ -1294,14 +1294,24 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 - **Opt-in flags checked under event profile**: `OCAK_QWEN4_QMV_SW=0` (600.0/523.1 ms) and
   `OCAK_HIP_QMV_BF16_WG=1` (600.3/522.5 ms) vs default 600.4/522.7 ms — both neutral; keep opt-in.
 
+### `7308f26` Cache-fill chunk count
+
+- `moe_cache_fill` per-miss chunk default 32 -> **4** (`OCAK_HIP_CACHE_FILL_CHUNKS`, 1..=256):
+  ~4 blocks per miss fits the 40 CUs without extra waves. `__launch_bounds__(128)` on
+  `qmvid_q8_iq4_xs_b32` was tested and reverted (neutral, and breaks the rows>4 env override).
+- **Measured (graphed IQ4 512/128 sweep)**: chunks 32 `~599.5-603 / 522.1-522.7 ms`; 16
+  `~596-598 / 521-522`; 8 `~592-593 / 516-519`; **4 `586.1-586.8 / 509.9-510.9`**; 3
+  `588.4 / 507.2`; 5 `590.6 / 516.3`; 2 `~604 / 515`; 1 `~680 / 570`. Verify total ~1123 ->
+  **~1096 ms** (-27 ms, -2.4%).
+
 ### Verification and current status
 
-- Gates at `024ab38`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
+- Gates at `7308f26`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
   9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored; IQ3 MTP check `maxdiff 0.0000`, 45/60,
   `HIP MTP CHECK OK` (parity IQ3 + IQ4 `PARITY OK` at `f7e1245`). (Default rustc 1.101 clippy has
   new lints in unrelated crates; keep CI gates on 1.97.0.)
 - **Open PR**: https://github.com/Mechres/ocak/pull/179.
-- **Decode verify gap**: ~1123 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
+- **Decode verify gap**: ~1096 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
   sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
   (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
   (`ssm_out` 8.9 MB near bandwidth ceiling; small matrices latency-bound), `qmvid_q8_iq4_xs_b32`
