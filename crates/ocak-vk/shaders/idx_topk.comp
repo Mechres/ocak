@@ -16,6 +16,11 @@ layout(set = 0, binding = 1) readonly buffer POOLED { uint pooled[]; };
 layout(set = 0, binding = 2) buffer SC { uint score[]; };
 #define KEY(i) unpackHalf2x16(pooled[(i) >> 1u])[(i) & 1u]
 #define SCORE_BITS(i) score[i]
+#elif defined(POOLED_F16)
+layout(set = 0, binding = 1) readonly buffer POOLED { uint pooled[]; };
+layout(set = 0, binding = 2) buffer SC { float score[]; };
+#define KEY(i) unpackHalf2x16(pooled[(i) >> 1u])[(i) & 1u]
+#define SCORE_BITS(i) floatBitsToUint(score[i])
 #else
 layout(set = 0, binding = 1) readonly buffer POOLED { float pooled[]; };
 layout(set = 0, binding = 2) buffer SC { float score[]; };

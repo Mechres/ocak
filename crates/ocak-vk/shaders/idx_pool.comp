@@ -3,10 +3,15 @@
 // indexer key norm, and rotate its first n_rot dims (neox pairs) at the block's first position. The position is the
 // multimodal (t, h, w) triple of that cache position: rotation pair i takes h when i % 3 == 1 (below 3 * sec1), w when
 // i % 3 == 2 (below 3 * sec2), t when i % 3 == 0 (below 3 * sec0) and 0 otherwise; for text all three are equal.
+// -DPOOLED_F16: packs pairs of pooled key floats into FP16 (packHalf2x16), halving VRAM and doubling idx_score BW.
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer RAW { float raw[]; };
 layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+#ifdef POOLED_F16
+layout(set = 0, binding = 2) writeonly buffer POOLED { uint pooled[]; };
+#else
 layout(set = 0, binding = 2) writeonly buffer POOLED { float pooled[]; };
+#endif
 layout(set = 0, binding = 3) readonly buffer P3 { int pos3[]; };
 layout(push_constant) uniform PC {
     uint b_lo;
@@ -18,6 +23,7 @@ layout(push_constant) uniform PC {
     uint sec0;
     uint sec1;
     uint sec2;
+    uint raw_ring_toks; // 0 = linear addressing, > 0 = ring buffer modulo raw_ring_toks
 } pc;
 shared float red[128];
 shared float buf[128];
@@ -25,7 +31,11 @@ void main() {
     uint b = pc.b_lo + gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
-    for (uint m = 0u; m < pc.kpool; m++) acc += raw[(b * pc.kpool + m) * pc.dim + tid];
+    for (uint m = 0u; m < pc.kpool; m++) {
+        uint tok = b * pc.kpool + m;
+        if (pc.raw_ring_toks > 0u) tok %= pc.raw_ring_toks;
+        acc += raw[tok * pc.dim + tid];
+    }
     acc /= float(pc.kpool);
     red[tid] = acc * acc;
     barrier();
@@ -50,5 +60,14 @@ void main() {
         float sn = sin(theta);
         o = (tid < half_rot) ? buf[tid] * c - buf[tid + half_rot] * sn : buf[tid - half_rot] * sn + buf[tid] * c;
     }
+#ifdef POOLED_F16
+    barrier();
+    buf[tid] = clamp(o, -65504.0, 65504.0);
+    barrier();
+    if (tid < pc.dim / 2u) {
+        pooled[b * (pc.dim / 2u) + tid] = packHalf2x16(vec2(buf[2u * tid], buf[2u * tid + 1u]));
+    }
+#else
     pooled[b * pc.dim + tid] = o;
+#endif
 }

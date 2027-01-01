@@ -179,6 +179,7 @@ struct GIdx {
     pooled: Buffer,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum GMixer {
     Linear {
         qkvz: GMat,
@@ -199,9 +200,11 @@ enum GMixer {
         q_norm: Buffer,
         k_norm: Buffer,
         /// This layer's own KV buffer (one per attention layer: no shared 4 GiB-limited buffer, and a layer can be
-        /// replaced by a bigger one without touching the others).
+        /// replaced by a bigger one without touching the others). In RBA mode this holds the canonical cold KV in GTT.
         kv: Buffer,
         idx: Option<GIdx>,
+        /// Optional fixed-size VRAM LRFU KV-page bank backing sparse attention at long context.
+        rba: Option<Box<crate::rba_kv::RbaGpuBank>>,
     },
 }
 
@@ -394,6 +397,7 @@ struct Bufs {
     idx_score: Buffer,
     idx_ids: Buffer,
     idx_cnt: Buffer,
+    rba_misses: Buffer,
     top_ids: Buffer,
     top_w: Buffer,
     e_gate: Arc<Buffer>,
@@ -501,9 +505,10 @@ fn make_bufs(ctx: &Arc<VkContext>, d: &BufDims, p: usize, cap: usize, pad: usize
         cache_misses: z(1 + 2 * crate::expert_cache::MAX_IDS_LIMIT)?,
         idx_k: z(p * d.idx_dim.max(1))?,
         idx_q: z(p * d.idx_heads.max(1) * d.idx_dim.max(1))?,
-        idx_score: z((ocak_vk::idx_score_slice() as usize) * (cap / d.idx_kpool.max(1) + 8))?,
+        idx_score: z(ocak_vk::idx_score_rows(cap, d.idx_kpool, p) * (cap / d.idx_kpool.max(1) + 8))?,
         idx_ids: z(p * (d.idx_top_k / d.idx_kpool.max(1)).max(1))?,
         idx_cnt: z(p)?,
+        rba_misses: z(1 + 2 * crate::rba_kv::RBA_MAX_PAGES)?,
         top_ids: z(p * d.n_used)?,
         top_w: z(p * d.n_used)?,
         e_gate,
@@ -721,6 +726,15 @@ pub struct Qwen4VkExec {
     is_last: bool,
     /// The residuals after this part's last layer, for the next card.
     handed: Vec<f32>,
+    /// RBA VRAM KV-page bank configuration and live state.
+    rba_cfg: crate::rba_kv::RbaConfig,
+    rba_active: bool,
+    is_apu: bool,
+    pooled_f16: bool,
+    rba_inval_from: Option<u32>,
+    rba_last_pos: usize,
+    verify_pos0: usize,
+    rba_prof_steps: usize,
 }
 
 /// One input position: its embedding (token or image; on every card but the first the residuals of all streams), the token the PLE hash sees, and its RoPE triple.
@@ -812,9 +826,20 @@ fn zeros_idx_raw(ctx: &Arc<VkContext>, n: usize) -> Result<Buffer, EngineError> 
     }
 }
 
-/// Replaces `buf` with a `new_bytes` one (zeroed when `zero`); growing copies the old contents over.
+/// Replaces `buf` with a `new_bytes` one (zeroed when `zero`); growing (or migrating heap) copies the old contents over.
 fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool, in_gtt: bool) -> Result<(), EngineError> {
-    if new_bytes == buf.size() {
+    regrow_in_heap(ctx, buf, new_bytes, zero, in_gtt, false)
+}
+
+fn regrow_in_heap(
+    ctx: &Arc<VkContext>,
+    buf: &mut Buffer,
+    new_bytes: u64,
+    zero: bool,
+    in_gtt: bool,
+    force_realloc: bool,
+) -> Result<(), EngineError> {
+    if new_bytes == buf.size() && !force_realloc {
         return Ok(());
     }
     let nb = if in_gtt {
@@ -828,10 +853,15 @@ fn regrow_in(ctx: &Arc<VkContext>, buf: &mut Buffer, new_bytes: u64, zero: bool,
     } else {
         ctx.create_device_buffer(new_bytes).map_err(be)?
     };
-    // Growing keeps the contents; shrinking is only done when they are dead (a request with no reusable prefix).
-    if new_bytes > buf.size() {
+    // Growing or migrating VRAM <-> GTT keeps the existing prefix; shrinking in place only runs on dead buffers.
+    let keep = if new_bytes > buf.size() || force_realloc {
+        buf.size().min(new_bytes)
+    } else {
+        0
+    };
+    if keep > 0 {
         let mut rec = ctx.try_begin().map_err(be)?;
-        rec.copy_buf_region(buf, 0, &nb, 0, buf.size());
+        rec.copy_buf_region(buf, 0, &nb, 0, keep);
         rec.finish_and_wait().map_err(be)?;
     }
     *buf = nb;
@@ -1363,12 +1393,19 @@ impl Qwen4VkExec {
                 .min(max_ctx)
         };
         let n_pages = cap.div_ceil(16) + 1;
+        let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
+        let rba_cfg = crate::rba_kv::RbaConfig::from_env();
+        let pooled_f16 = crate::qwen4_exec::qwen4_pooled_f16();
+        let rba_active = idx_dim > 0 && rba_cfg.active_for(cap, is_apu);
+        let raw_ring_toks = (pb_pad + 64).next_multiple_of(idx_kpool.max(64));
+        let pooled_elem_bytes = if pooled_f16 { 2usize } else { 4usize };
         let mtp_cap0 = MTP_CAP0.min(max_ctx.max(256));
         let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0));
         let mtp_kv_fixed = if mtp_file.is_some() { mtp_cap0 as u64 * MTP_KV_PER_TOK } else { 0 };
         let mtp_vram = mtp_base_vram + mtp_kv_fixed;
         // VRAM left for routed experts when the caches hold `cap` tokens: free VRAM at load minus the dense weights,
-        // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
+        // scratch, one staging layer, the KV/indexer caches (or fixed RBA bank) for `cap`, the MTP head's fixed-window
+        // caches and a margin.
         let vk_vram = ctx.vram_bytes();
         let vk_free = dgpu_free(&ctx);
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
@@ -1380,8 +1417,12 @@ impl Qwen4VkExec {
                 (Some(p), Some(t)) => {
                     let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
                     let fixed = (512 << 20) + vision + p.min_resident() + mtp_vram;
-                    let page = p.page_bytes;
-                    Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
+                    let plan_copy = *p;
+                    let has_idx = idx_dim > 0;
+                    Box::new(move |c| {
+                        let rba_p = (has_idx && rba_cfg.active_for(c, is_apu)).then_some(rba_cfg.pages);
+                        free.saturating_sub(fixed + plan_copy.vram_for_cap(c, rba_p, pb))
+                    })
                 }
                 // Not an amdgpu device (NVIDIA / Intel, Windows): the driver's memory budget, else Vulkan's
                 // DEVICE_LOCAL heap less a 768 MiB desktop reserve.
@@ -1394,8 +1435,12 @@ impl Qwen4VkExec {
                         None => (vk_vram.saturating_sub(768 << 20), 256 << 20),
                     };
                     let fixed = margin + vision + p.min_resident() + mtp_vram;
-                    let page = p.page_bytes;
-                    Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
+                    let plan_copy = *p;
+                    let has_idx = idx_dim > 0;
+                    Box::new(move |c| {
+                        let rba_p = (has_idx && rba_cfg.active_for(c, is_apu)).then_some(rba_cfg.pages);
+                        free.saturating_sub(fixed + plan_copy.vram_for_cap(c, rba_p, pb))
+                    })
                 }
                 _ => Box::new(|_| 6500 << 20),
             },
@@ -1436,22 +1481,13 @@ impl Qwen4VkExec {
         let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
-                let raw_extra = if crate::qwen4_exec::qwen4_raw_in_gtt() {
-                    p.raw_page_bytes
-                } else {
-                    0
-                };
-                let ctx = (cap as u64 / 16 + 1) * (p.page_bytes + raw_extra);
+                let ctx = p.vram_for_cap(cap, None, pb);
                 t.effective_free_bytes()
                     .saturating_sub((512 << 20) + vision + p.min_resident() + ctx + mtp_vram + mtp_gtt)
             }
             (Some(p), Some(t)) if t.gtt_total_bytes > 0 => {
-                let raw_gtt = if crate::qwen4_exec::qwen4_raw_in_gtt() {
-                    (cap as u64 / 16 + 1) * p.raw_page_bytes
-                } else {
-                    0
-                };
-                free_host.saturating_sub(host_reserve + mtp_gtt + raw_gtt)
+                let cold_kv = if rba_active { p.cold_kv_bytes(cap) } else { 0 };
+                free_host.saturating_sub(host_reserve + mtp_gtt + cold_kv)
             }
             (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
             _ if disk_mode != DiskCacheMode::Off => {
@@ -1466,13 +1502,13 @@ impl Qwen4VkExec {
                 };
                 #[cfg(not(windows))]
                 let host_cap = free_host;
-                host_cap.saturating_sub(host_reserve + mtp_gtt)
+                let cold_kv = plan.as_ref().filter(|_| rba_active).map_or(0, |p| p.cold_kv_bytes(cap));
+                host_cap.saturating_sub(host_reserve + mtp_gtt + cold_kv)
             }
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
         let n_exp_total = cpu.n_expert_used().0;
         let n_l = layers_w.len();
-        let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
         let pi = PlanInputs::new_with_mode(
             layers_w
                 .iter()
@@ -1558,26 +1594,41 @@ impl Qwen4VkExec {
                     k_norm,
                     o,
                     idx,
-                } => GMixer::Full {
-                    q: upload_mat(&ctx, &g, q)?,
-                    k: upload_mat(&ctx, &g, k)?,
-                    v: upload_mat(&ctx, &g, v)?,
-                    o: upload_mat(&ctx, &g, o)?,
-                    q_norm: upload_f32(&ctx, q_norm)?,
-                    k_norm: upload_f32(&ctx, k_norm)?,
-                    kv: ctx.create_device_buffer(((n_pages * page_words) as u64 * 4).max(16)).map_err(be)?,
-                    idx: match idx {
-                        Some(w) => Some(GIdx {
-                            q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
-                            k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
-                            q_norm: upload_f32(&ctx, &w.q_norm)?,
-                            k_norm: upload_f32(&ctx, &w.k_norm)?,
-                            raw: zeros_idx_raw(&ctx, (cap + pb_pad) * idx_dim)?,
-                            pooled: zeros(&ctx, (cap / idx_kpool.max(1) + 8) * idx_dim)?,
-                        }),
-                        None => None,
-                    },
-                },
+                } => {
+                    let kv_bytes = ((n_pages * page_words) as u64 * 4).max(16);
+                    let kv = if rba_active {
+                        ctx.create_gtt_buffer(kv_bytes).map_err(be)?
+                    } else {
+                        ctx.create_device_buffer(kv_bytes).map_err(be)?
+                    };
+                    let rba = if rba_active && idx.is_some() {
+                        Some(Box::new(crate::rba_kv::RbaGpuBank::new(&ctx, rba_cfg.pages, n_pages, page_words)?))
+                    } else {
+                        None
+                    };
+                    let pooled_words = ((cap / idx_kpool.max(1) + 8) * idx_dim * pooled_elem_bytes).div_ceil(4);
+                    GMixer::Full {
+                        q: upload_mat(&ctx, &g, q)?,
+                        k: upload_mat(&ctx, &g, k)?,
+                        v: upload_mat(&ctx, &g, v)?,
+                        o: upload_mat(&ctx, &g, o)?,
+                        q_norm: upload_f32(&ctx, q_norm)?,
+                        k_norm: upload_f32(&ctx, k_norm)?,
+                        kv,
+                        idx: match idx {
+                            Some(w) => Some(GIdx {
+                                q_proj: upload_mat(&ctx, &g, &w.q_proj)?,
+                                k_proj: upload_mat(&ctx, &g, &w.k_proj)?,
+                                q_norm: upload_f32(&ctx, &w.q_norm)?,
+                                k_norm: upload_f32(&ctx, &w.k_norm)?,
+                                raw: zeros_idx_raw(&ctx, raw_ring_toks * idx_dim)?,
+                                pooled: zeros(&ctx, pooled_words)?,
+                            }),
+                            None => None,
+                        },
+                        rba,
+                    }
+                }
             };
             let f = &l.ffn;
             let sg = {
@@ -1820,7 +1871,29 @@ impl Qwen4VkExec {
             first: span.start,
             is_last,
             handed: Vec::new(),
+            rba_cfg,
+            rba_active,
+            is_apu,
+            pooled_f16,
+            rba_inval_from: None,
+            rba_last_pos: 0,
+            verify_pos0: 0,
+            rba_prof_steps: 0,
         };
+        if rba_active {
+            let n_full = ex
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, GMixer::Full { rba: Some(_), .. }))
+                .count();
+            let bank_mib = (n_full as u64 * rba_cfg.pages as u64 * page_words as u64 * 4) >> 20;
+            eprintln!(
+                "ocak: qwen4exp RBA KV bank active ({} pages/layer = {} MiB VRAM across {n_full} full layers, cold KV in GTT, pooled={})",
+                rba_cfg.pages,
+                bank_mib,
+                if pooled_f16 { "f16" } else { "f32" }
+            );
+        }
         if let Some(m) = &mtp_file {
             match ex.attach_mtp(m) {
                 Ok(()) => eprintln!("ocak: qwen4exp MTP head attached ({})", m.path.display()),
@@ -1862,11 +1935,89 @@ impl Qwen4VkExec {
         self.grow(self.tier_for(need))
     }
 
+    /// Fixed capacity (tokens) of each full layer's ring-buffered `ix.raw` tensor.
+    fn raw_ring_toks(&self) -> usize {
+        let kpool = self.cpu.idx_params().3.max(1);
+        (self.pb_pad + 64).next_multiple_of(kpool.max(64))
+    }
+
+    fn pooled_elem_bytes(&self) -> usize {
+        if self.pooled_f16 {
+            2
+        } else {
+            4
+        }
+    }
+
+    fn pooled_bytes_for(&self, cap: usize) -> u64 {
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        ((cap / kpool.max(1) + 8) * idx_dim * self.pooled_elem_bytes()) as u64
+    }
+
+    /// Writes `bt` raw indexer keys from `src[src_tok_off..]` into the circular `raw` buffer at `pos0 % ring_toks`.
+    #[allow(clippy::too_many_arguments)]
+    fn rec_write_idx_raw(
+        rec: &mut ocak_vk::Recorder<'_>,
+        src: &Buffer,
+        src_tok_off: usize,
+        raw: &Buffer,
+        pos0: usize,
+        bt: usize,
+        idim: usize,
+        ring_toks: usize,
+    ) {
+        debug_assert!(bt <= ring_toks);
+        let start = pos0 % ring_toks;
+        let first = bt.min(ring_toks - start);
+        rec.copy(src, (src_tok_off * idim) as u64, raw, (start * idim) as u64, (first * idim) as u32);
+        let rem = bt - first;
+        if rem > 0 {
+            rec.copy(src, ((src_tok_off + first) * idim) as u64, raw, 0, (rem * idim) as u32);
+        }
+    }
+
+    fn mark_rba_inval(&mut self, from_page: u32) {
+        if self.rba_active {
+            self.rba_inval_from = Some(self.rba_inval_from.map_or(from_page, |p| p.min(from_page)));
+        }
+    }
+
+    fn log_rba_stats(&self, tag: &str) {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let mut agg = crate::rba_kv::RbaStats::default();
+        let mut n_banks = 0usize;
+        for l in &self.layers {
+            if let GMixer::Full { rba: Some(bank), .. } = &l.mixer {
+                if let Ok(st) = bank.read_stats(&self.ctx) {
+                    agg.add(st);
+                    n_banks += 1;
+                }
+            }
+        }
+        if n_banks == 0 || (agg.hits + agg.misses + agg.refreshes) == 0 {
+            return;
+        }
+        let mib_total = agg.pcie_bytes(page_bytes) as f64 / (1024.0 * 1024.0);
+        let mib_per_step = if agg.steps > 0 { mib_total / agg.steps as f64 } else { 0.0 };
+        eprintln!(
+            "ocak: RBA[{tag}]: {:.2}% hit ({} hits, {} misses, {} refreshes over {} steps, {n_banks} layers, {:.2} MiB/tok PCIe)",
+            agg.hit_rate() * 100.0,
+            agg.hits,
+            agg.misses,
+            agg.refreshes,
+            agg.steps,
+            mib_per_step
+        );
+    }
+
     /// Gives VRAM back after a long request: moves to the smaller capacity `new_cap` and the expert placement a fresh load
     /// with that context would choose. Only for a request that reuses nothing in the caches (their contents are dropped).
     fn shrink(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
         let old_cap = self.cap;
+        self.mark_rba_inval(0);
+        self.rba_last_pos = 0;
         // Reset first: if anything below fails, the next `ensure_cap` rebuilds every buffer for the tier it needs.
         self.cap = 256;
         self.resize_buffers(new_cap)?;
@@ -2163,12 +2314,13 @@ impl Qwen4VkExec {
                 ple_tmp,
                 pos3_all,
                 idx_score,
+                rba_misses,
                 logits,
                 pt,
                 factors,
                 ..
             } = old;
-            (ple_hist, ple_tmp, pos3_all, idx_score, logits, pt, factors)
+            (ple_hist, ple_tmp, pos3_all, idx_score, rba_misses, logits, pt, factors)
         };
         let (nb, p) = match make_bufs(&ctx, &self.bd, p, 0, 0, zeros(&ctx, 4)?) {
             Ok(b) => (b, p),
@@ -2179,7 +2331,16 @@ impl Qwen4VkExec {
             Err(e) => return Err(e),
         };
         let mut nb = nb;
-        (nb.ple_hist, nb.ple_tmp, nb.pos3_all, nb.idx_score, nb.logits, nb.pt, nb.factors) = keep;
+        (
+            nb.ple_hist,
+            nb.ple_tmp,
+            nb.pos3_all,
+            nb.idx_score,
+            nb.rba_misses,
+            nb.logits,
+            nb.pt,
+            nb.factors,
+        ) = keep;
         self.b = nb;
         self.pb = p;
         Ok(())
@@ -2295,10 +2456,12 @@ impl Qwen4VkExec {
             None => dgpu_free(&self.ctx),
         };
         let disk_mode = self.disk_store.is_some();
+        let want_rba = self.cpu.idx_params().1 > 0 && self.rba_cfg.active_for(new_cap, self.is_apu);
         let mut live_cap_budget: Option<u64> = None;
         if let (Some(p), Some(free_now)) = (self.mem_plan(self.pb), free_now) {
-            let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
-            let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
+            let old_vram = p.vram_for_cap(old_cap, self.rba_active.then_some(self.rba_cfg.pages), self.pb);
+            let new_vram = p.vram_for_cap(new_cap, want_rba.then_some(self.rba_cfg.pages), self.pb);
+            let delta = new_vram.saturating_sub(old_vram);
             let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
             let freed = if disk_mode {
                 // DiskCached layers can shrink down to `min_slots` in VRAM without spilling to GTT/CPU.
@@ -2364,6 +2527,11 @@ impl Qwen4VkExec {
         self.gs.pi.cache_off = saved_cache_off;
         result?;
         self.cap = new_cap;
+        if self.rba_active {
+            if let Some(ds) = self.disk_store.as_mut() {
+                ds.adapt_memory(true);
+            }
+        }
         self.log_capacity(old_cap, t0);
         Ok(())
     }
@@ -2371,26 +2539,54 @@ impl Qwen4VkExec {
     fn resize_buffers(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let ctx = Arc::clone(&self.ctx);
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kpool = kpool.max(1);
-        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
+        let page_words = ocak_vk::kv_page_words(n_kv, hd);
+        let page_bytes = page_words as u64 * 4;
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
-        let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
-        let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
+        let pooled_bytes = self.pooled_bytes_for(new_cap);
         let gtt = self.seq_gtt;
-        let regrow_mixer = |m: &mut GMixer| -> Result<(), EngineError> {
-            if let GMixer::Full { kv, idx, .. } = m {
-                regrow_in(&ctx, kv, new_pages * page_bytes, false, gtt)?;
+        let want_rba = idx_dim > 0 && !self.slot_mode() && !gtt && self.rba_cfg.active_for(new_cap, self.is_apu);
+        let rba_pages = self.rba_cfg.pages;
+        let was_rba = self.rba_active;
+        let kv_gtt = gtt || want_rba;
+        for l in &mut self.layers {
+            if let GMixer::Full { kv, idx, rba, .. } = &mut l.mixer {
+                let layer_had_rba = rba.is_some();
+                if !want_rba && layer_had_rba {
+                    // Release the VRAM bank before moving KV back into VRAM (shrink path).
+                    *rba = None;
+                }
+                regrow_in_heap(&ctx, kv, new_pages * page_bytes, false, kv_gtt, want_rba != layer_had_rba)?;
                 if let Some(ix) = idx {
-                    regrow_in(&ctx, &mut ix.raw, raw_bytes, true, gtt || crate::qwen4_exec::qwen4_raw_in_gtt())?;
+                    // `ix.raw` is a fixed-size ring buffer (`raw_ring_toks`) and never needs resizing.
                     regrow_in(&ctx, &mut ix.pooled, pooled_bytes, true, gtt)?;
                 }
+                if want_rba && idx.is_some() {
+                    if let Some(bank) = rba.as_mut() {
+                        bank.grow_pt(&ctx, new_pages as usize)?;
+                    } else {
+                        *rba = Some(Box::new(crate::rba_kv::RbaGpuBank::new(
+                            &ctx,
+                            rba_pages,
+                            new_pages as usize,
+                            page_words,
+                        )?));
+                    }
+                }
             }
-            Ok(())
-        };
-        for l in &mut self.layers {
-            regrow_mixer(&mut l.mixer)?;
         }
+        if want_rba && !was_rba {
+            let n_full = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, GMixer::Full { rba: Some(_), .. }))
+                .count();
+            let bank_mib = (n_full as u64 * rba_pages as u64 * page_bytes) >> 20;
+            eprintln!(
+                "ocak: qwen4exp RBA KV bank activated at {new_cap} tokens ({rba_pages} pages/layer = {bank_mib} MiB VRAM, cold KV in GTT)"
+            );
+        }
+        self.rba_active = want_rba;
         regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb_pad) * 12) as u64, true, gtt)?;
         let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap, usize::max);
         self.fit_scratch(scratch)
@@ -2436,6 +2632,8 @@ impl Qwen4VkExec {
             swap(&mut m.cap, &mut ms.cap);
         }
         swap(&mut self.pending_mtp_warm, &mut s.pending_warm);
+        self.mark_rba_inval(0);
+        self.rba_last_pos = 0;
     }
 
     /// Copies the working sequence's state into `set` (`to_set`) or back, each buffer up to the smaller of the two sizes:
@@ -2481,6 +2679,8 @@ impl Qwen4VkExec {
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
         let kv_bytes = (len.div_ceil(16) * ocak_vk::kv_page_words(n_kv, hd) * 4) as u64;
+        let raw_ring = self.raw_ring_toks();
+        let elem_bytes = self.pooled_elem_bytes();
         let mut parts = Vec::new();
         let (mut fi, mut li) = (0, 0);
         for l in &self.layers {
@@ -2493,8 +2693,8 @@ impl Qwen4VkExec {
                     fi += 1;
                     parts.push((kv, kv_bytes));
                     if let Some((raw, pooled)) = idx {
-                        parts.push((raw, (len * idx_dim * 4) as u64));
-                        parts.push((pooled, (len.div_ceil(kpool.max(1)) * idx_dim * 4) as u64));
+                        parts.push((raw, (len.min(raw_ring) * idx_dim * 4) as u64));
+                        parts.push((pooled, (len.div_ceil(kpool.max(1)) * idx_dim * elem_bytes) as u64));
                     }
                 }
                 GMixer::Linear { conv_state, ssm_state, .. } => {
@@ -2546,20 +2746,18 @@ impl Qwen4VkExec {
     /// VRAM one sequence's caches take at `cap` tokens when they are not in GTT.
     fn seq_vram_bytes(&self, cap: usize) -> u64 {
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kpool = kpool.max(1);
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let raw_gtt = crate::qwen4_exec::qwen4_raw_in_gtt();
+        let raw_bytes = if raw_gtt { 0 } else { (self.raw_ring_toks() * idx_dim * 4) as u64 };
+        let pooled_bytes = self.pooled_bytes_for(cap);
         let mut bytes = ((cap + self.pb_pad) * 12) as u64 + self.b.ple_hist.size();
         for l in &self.layers {
             bytes += match &l.mixer {
                 GMixer::Full { idx, .. } => {
                     let kv = (cap.div_ceil(16) + 1) as u64 * page_bytes;
                     let ix = match idx {
-                        Some(_) => {
-                            let raw = if raw_gtt { 0 } else { (cap + self.pb_pad) * idx_dim * 4 };
-                            (raw + (cap / kpool + 8) * idx_dim * 4) as u64
-                        }
+                        Some(_) => raw_bytes + pooled_bytes,
                         None => 0,
                     };
                     kv + ix
@@ -2574,10 +2772,11 @@ impl Qwen4VkExec {
         let ctx = &self.ctx;
         let z = |n: usize| if gtt { zeros_gtt(ctx, n) } else { zeros(ctx, n) };
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kpool = kpool.max(1);
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let kv_bytes = (cap.div_ceil(16) + 1) as u64 * page_bytes;
+        let raw_ring = self.raw_ring_toks();
+        let pooled_words = (self.pooled_bytes_for(cap) as usize).div_ceil(4);
         let mut full = Vec::new();
         let mut lin = Vec::new();
         for l in &self.layers {
@@ -2592,11 +2791,11 @@ impl Qwen4VkExec {
                     let ix = match idx {
                         Some(_) => {
                             let raw = if gtt || crate::qwen4_exec::qwen4_raw_in_gtt() {
-                                zeros_gtt(ctx, (cap + self.pb_pad) * idx_dim)?
+                                zeros_gtt(ctx, raw_ring * idx_dim)?
                             } else {
-                                zeros(ctx, (cap + self.pb_pad) * idx_dim)?
+                                zeros(ctx, raw_ring * idx_dim)?
                             };
-                            Some((raw, z((cap / kpool + 8) * idx_dim)?))
+                            Some((raw, z(pooled_words)?))
                         }
                         None => None,
                     };
@@ -2650,14 +2849,14 @@ impl Qwen4VkExec {
     /// Host memory of a parked sequence with room for `cap` tokens (the buffers of `new_seq_in`).
     fn parked_seq_bytes(&self, cap: usize) -> u64 {
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kv = (cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4;
-        let index = (cap + self.pb_pad + cap / kpool.max(1) + 8) * idx_dim * 4;
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
+        let kv = ((cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4) as u64;
+        let index = (self.raw_ring_toks() * idx_dim * 4) as u64 + self.pooled_bytes_for(cap);
         let layers: u64 = self
             .layers
             .iter()
             .map(|l| match &l.mixer {
-                GMixer::Full { idx, .. } => (kv + if idx.is_some() { index } else { 0 }) as u64,
+                GMixer::Full { idx, .. } => kv + if idx.is_some() { index } else { 0 },
                 GMixer::Linear { conv_state, ssm_state, .. } => conv_state.size() + ssm_state.size(),
             })
             .sum();
@@ -2732,7 +2931,7 @@ impl Qwen4VkExec {
         let ctx = Arc::clone(&self.ctx);
         let kpool = self.cpu.idx_params().3.max(1);
         let pages = (cap.div_ceil(16) + 1) as u64;
-        let score = zeros(&ctx, (ocak_vk::idx_score_slice() as usize).min(self.pb) * (cap / kpool + 8))?;
+        let score = zeros(&ctx, ocak_vk::idx_score_rows(cap, kpool, self.pb) * (cap / kpool + 8))?;
         let pt: Vec<u32> = (0..pages as u32).collect();
         let pt_buf = ctx.create_device_buffer((pages * 4).max(16)).map_err(be)?;
         ctx.upload(&pt_buf, 0, bytemuck::cast_slice(&pt)).map_err(be)?;
@@ -2950,7 +3149,7 @@ impl Qwen4VkExec {
             .ok_or_else(|| EngineError::Unsupported("not a matching Qwen4 MTP file".into()))?;
         let ctx = Arc::clone(&self.ctx);
         let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
         let mtp_cap = MTP_CAP0.min(self.max_ctx.max(256));
         let n_pages = mtp_cap.div_ceil(16) + 1;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
@@ -2967,6 +3166,8 @@ impl Qwen4VkExec {
         else {
             return Err(EngineError::Unsupported("MTP block is not a full-attention layer".into()));
         };
+        let raw_ring = self.raw_ring_toks();
+        let mtp_pooled_words = (self.pooled_bytes_for(mtp_cap) as usize).div_ceil(4);
         let mixer = GMixer::Full {
             q: upload_mat(&ctx, mg, q)?,
             k: upload_mat(&ctx, mg, k)?,
@@ -2981,11 +3182,12 @@ impl Qwen4VkExec {
                     k_proj: upload_mat(&ctx, mg, &w.k_proj)?,
                     q_norm: upload_f32(&ctx, &w.q_norm)?,
                     k_norm: upload_f32(&ctx, &w.k_norm)?,
-                    raw: zeros_idx_raw(&ctx, (mtp_cap + self.pb_pad) * idx_dim)?,
-                    pooled: zeros(&ctx, (mtp_cap / idx_kpool.max(1) + 8) * idx_dim)?,
+                    raw: zeros_idx_raw(&ctx, raw_ring * idx_dim)?,
+                    pooled: zeros(&ctx, mtp_pooled_words)?,
                 }),
                 None => None,
             },
+            rba: None,
         };
         // The MTP block runs one token at a time, so its experts never take the grouped path that copies a layer
         // into the staging buffers: their size does not matter here.
@@ -3194,17 +3396,14 @@ impl Qwen4VkExec {
         }
         let ctx = Arc::clone(&self.ctx);
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
-        let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
-        let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
+        let pooled_bytes = self.pooled_bytes_for(new_cap);
         if let Some(m) = &mut self.mtp {
             if let GMixer::Full { kv, idx, .. } = &mut m.layer.mixer {
                 regrow(&ctx, kv, new_pages * page_bytes, false)?;
                 if let Some(ix) = idx {
-                    regrow_in(&ctx, &mut ix.raw, raw_bytes, true, crate::qwen4_exec::qwen4_raw_in_gtt())?;
+                    // `ix.raw` is a fixed-size ring buffer (`raw_ring_toks`).
                     regrow(&ctx, &mut ix.pooled, pooled_bytes, true)?;
                 }
             }
@@ -3379,6 +3578,7 @@ impl Qwen4VkExec {
         }
         let inputs = self.text_inputs(tokens, rows, pos0)?;
         self.vbt = tokens.len();
+        self.verify_pos0 = pos0;
         self.vlogits_out = logits;
         let r = self.run_inputs(&inputs, pos0, true);
         self.vbt = 0;
@@ -3592,9 +3792,10 @@ impl Qwen4VkExec {
             Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
         }
         rec.barrier();
+        let raw_ring = self.raw_ring_toks();
         rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
         if let Some(ix) = idx {
-            rec.copy(&b.idx_k, 0, &ix.raw, (pos0 * idim) as u64, bt * idim as u32);
+            Self::rec_write_idx_raw(rec, &b.idx_k, 0, &ix.raw, pos0, bt as usize, idim, raw_ring);
         }
         rec.barrier();
         if bt == 1 {
@@ -3612,7 +3813,7 @@ impl Qwen4VkExec {
             let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
             if b_hi > b_lo {
                 let secs = self.cpu.rope_sections().map(|v| v as u32);
-                rec.idx_pool(
+                rec.idx_pool_ext(
                     &ix.raw,
                     &ix.k_norm,
                     &ix.pooled,
@@ -3625,6 +3826,8 @@ impl Qwen4VkExec {
                     base,
                     eps,
                     [secs[0], secs[1], secs[2]],
+                    raw_ring as u32,
+                    self.pooled_f16,
                 );
             }
         }
@@ -3642,6 +3845,7 @@ impl Qwen4VkExec {
             k_norm,
             kv,
             idx,
+            rba,
         } = &l.mixer
         else {
             unreachable!()
@@ -3679,6 +3883,7 @@ impl Qwen4VkExec {
         let top_pool = (itop / kpool.max(1)) as u32;
         let sparse =
             idx.is_some() && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("OCAK_QWEN4_DENSE").is_err();
+        let raw_ring = self.raw_ring_toks();
         if let Some(ix) = idx {
             let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
             Self::mm(rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
@@ -3686,7 +3891,7 @@ impl Qwen4VkExec {
                 Self::mm(rec, &ix.q_proj, 0, ix.q_proj.m, &b.mixed, &b.idx_q, bt);
             }
             rec.barrier();
-            rec.copy(&b.idx_k, 0, &ix.raw, (pos0 * idim) as u64, bt * idu);
+            Self::rec_write_idx_raw(rec, &b.idx_k, 0, &ix.raw, pos0, bt as usize, idim, raw_ring);
             if sparse {
                 rec.rms_norm_heads_batch(&b.idx_q, 0, &ix.q_norm, ihu, idu, eps, bt);
             }
@@ -3732,7 +3937,7 @@ impl Qwen4VkExec {
             }
             let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
             if b_hi > b_lo {
-                rec.idx_pool(
+                rec.idx_pool_ext(
                     &ix.raw,
                     &ix.k_norm,
                     &ix.pooled,
@@ -3745,13 +3950,15 @@ impl Qwen4VkExec {
                     base,
                     eps,
                     [secs[0], secs[1], secs[2]],
+                    raw_ring as u32,
+                    self.pooled_f16,
                 );
             }
             rec.barrier();
             if sparse {
                 let stride = (self.cap / kpool + 8) as u32;
                 let wscale = 1.0 / (idim as f32).sqrt();
-                rec.idx_topk(
+                rec.idx_topk_ext(
                     &b.idx_q,
                     &ix.pooled,
                     &b.idx_score,
@@ -3765,29 +3972,127 @@ impl Qwen4VkExec {
                     stride,
                     wscale,
                     bt,
+                    self.pooled_f16,
                 );
                 rec.barrier();
             }
         }
         if sparse {
             let scale = 1.0 / (hd as f32).sqrt();
-            rec.attn_sparse(
-                &b.q,
-                kv,
-                0,
-                &b.pt,
-                &b.idx_ids,
-                &b.idx_cnt,
-                &b.attn,
-                nh,
-                nkv,
-                hdu,
-                pos0 as u32,
-                kpool as u32,
-                top_pool,
-                scale,
-                bt,
-            );
+            if let Some(bank) = rba
+                .as_ref()
+                .filter(|_| bt as usize <= self.rba_cfg.max_batch_for(top_pool as usize))
+            {
+                let dirty_lo = (pos0 >> 4) as u32;
+                let dirty_hi = ((pos0 + bt as usize - 1) >> 4) as u32;
+                rec.rba_resolve(
+                    &b.idx_ids,
+                    &b.idx_cnt,
+                    &bank.pt_vram,
+                    &bank.state,
+                    &b.rba_misses,
+                    pos0 as u32,
+                    bt,
+                    kpool as u32,
+                    top_pool,
+                    bank.n_slots,
+                    bank.cap_pages,
+                    dirty_lo,
+                    dirty_hi,
+                );
+                rec.barrier();
+                let max_copies = (bt * top_pool + bt + (dirty_hi - dirty_lo + 1)).min(bank.n_slots);
+                rec.rba_admit(&b.rba_misses, kv, &bank.bank, bank.page_vec4, max_copies);
+                rec.barrier();
+                rec.attn_sparse(
+                    &b.q,
+                    &bank.bank,
+                    0,
+                    &bank.pt_vram,
+                    &b.idx_ids,
+                    &b.idx_cnt,
+                    &b.attn,
+                    nh,
+                    nkv,
+                    hdu,
+                    pos0 as u32,
+                    kpool as u32,
+                    top_pool,
+                    scale,
+                    bt,
+                );
+            } else if let Some(bank) = rba.as_ref().filter(|_| self.rba_cfg.prefill_slice > 0) {
+                // Sub-sliced RBA prefill: invalidate any stale slots in this chunk's written range, then
+                // step through `prefill_slice`-token slices via `rba_resolve_at` + `rba_admit` +
+                // `attn_sparse_rba_from` (transparently reading any rare overflow page from `kv_cold`).
+                // Cuts prefill PCIe traffic ~10x and leaves `bank` pre-warmed for decode token 0!
+                rec.rba_invalidate(&bank.pt_vram, &bank.state, (pos0 >> 4) as u32, bank.n_slots, bank.cap_pages);
+                rec.barrier();
+                let slice = self.rba_cfg.prefill_slice as u32;
+                let mut sub = 0u32;
+                while sub < bt {
+                    let len = slice.min(bt - sub);
+                    rec.rba_resolve_at(
+                        &b.idx_ids,
+                        &b.idx_cnt,
+                        &bank.pt_vram,
+                        &bank.state,
+                        &b.rba_misses,
+                        pos0 as u32 + sub,
+                        sub,
+                        len,
+                        kpool as u32,
+                        top_pool,
+                        bank.n_slots,
+                        bank.cap_pages,
+                        1,
+                        0,
+                    );
+                    rec.barrier();
+                    rec.rba_admit(&b.rba_misses, kv, &bank.bank, bank.page_vec4, bank.n_slots);
+                    rec.barrier();
+                    rec.attn_sparse_rba_from(
+                        &b.q,
+                        &bank.bank,
+                        kv,
+                        0,
+                        &bank.pt_vram,
+                        &b.idx_ids,
+                        &b.idx_cnt,
+                        &b.attn,
+                        sub,
+                        nh,
+                        nkv,
+                        hdu,
+                        pos0 as u32 + sub,
+                        kpool as u32,
+                        top_pool,
+                        scale,
+                        len,
+                        bt <= 4,
+                    );
+                    rec.barrier();
+                    sub += len;
+                }
+            } else {
+                rec.attn_sparse(
+                    &b.q,
+                    kv,
+                    0,
+                    &b.pt,
+                    &b.idx_ids,
+                    &b.idx_cnt,
+                    &b.attn,
+                    nh,
+                    nkv,
+                    hdu,
+                    pos0 as u32,
+                    kpool as u32,
+                    top_pool,
+                    scale,
+                    bt,
+                );
+            }
         } else if bt >= 16 {
             rec.attention_prefill(&b.q, 0, kv, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
         } else {
@@ -4003,6 +4308,7 @@ impl Qwen4VkExec {
             .map(|r| idx.is_some() && r.pos + 1 > top_pool as usize * kpool + kpool - 1 && !dense_env)
             .collect();
         let any_sparse = sparse.iter().any(|&x| x);
+        let raw_ring = self.raw_ring_toks();
         if let Some(ix) = idx {
             let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
             let secs = self.cpu.rope_sections().map(|v| v as u32);
@@ -4013,7 +4319,7 @@ impl Qwen4VkExec {
             rec.barrier();
             for (r, row) in rows.iter().enumerate() {
                 let (raw, _) = self.row_set(row).full[fi].1.as_ref().expect("indexer caches");
-                rec.copy(&b.idx_k, (r * idim) as u64, raw, (row.pos * idim) as u64, idu);
+                Self::rec_write_idx_raw(rec, &b.idx_k, r, raw, row.pos, 1, idim, raw_ring);
             }
             if any_sparse {
                 rec.rms_norm_heads_batch(&b.idx_q, 0, &ix.q_norm, ihu, idu, eps, bt);
@@ -4028,7 +4334,7 @@ impl Qwen4VkExec {
                 if (row.pos + 1).is_multiple_of(kpool) {
                     let set = self.row_set(row);
                     let (raw, pooled) = set.full[fi].1.as_ref().expect("indexer caches");
-                    rec.idx_pool(
+                    rec.idx_pool_ext(
                         raw,
                         &ix.k_norm,
                         pooled,
@@ -4041,6 +4347,8 @@ impl Qwen4VkExec {
                         base,
                         eps,
                         [secs[0], secs[1], secs[2]],
+                        raw_ring as u32,
+                        self.pooled_f16,
                     );
                 }
             }
@@ -4062,7 +4370,7 @@ impl Qwen4VkExec {
                     let set = self.row_set(row);
                     let pooled = &set.full[fi].1.as_ref().expect("indexer caches").1;
                     let stride = (set.cap / kpool + 8) as u32;
-                    rec.idx_topk(
+                    rec.idx_topk_ext(
                         &rs.idx_q,
                         pooled,
                         &b.idx_score,
@@ -4076,6 +4384,7 @@ impl Qwen4VkExec {
                         stride,
                         wscale,
                         1,
+                        self.pooled_f16,
                     );
                     rec.barrier();
                 }
@@ -4884,6 +5193,32 @@ impl Qwen4VkExec {
                 rec.update(&self.b.ple_e, 0, bytemuck::cast_slice(&pe));
             }
         }
+        // Keep the RBA VRAM KV bank strictly coherent with `kv_cold` across prefill chunks, rollbacks,
+        // and backwards position jumps without extra submits.
+        if !multi && self.rba_active {
+            let (_, _, itop, kpool) = self.cpu.idx_params();
+            let kpool = kpool.max(1);
+            let top_pool = itop / kpool;
+            let will_use_rba = pos0 + tokens.len() > top_pool * kpool + kpool - 1
+                && std::env::var("OCAK_QWEN4_DENSE").is_err()
+                && (tokens.len() <= self.rba_cfg.max_batch_for(top_pool) || self.rba_cfg.prefill_slice > 0);
+            if pos0 < self.rba_last_pos {
+                self.mark_rba_inval((pos0 >> 4) as u32);
+            }
+            if will_use_rba {
+                if let Some(from_page) = self.rba_inval_from.take() {
+                    for l in &self.layers {
+                        if let GMixer::Full { rba: Some(bank), .. } = &l.mixer {
+                            rec.rba_invalidate(&bank.pt_vram, &bank.state, from_page, bank.n_slots, bank.cap_pages);
+                        }
+                    }
+                    rec.barrier();
+                }
+            } else {
+                self.mark_rba_inval((pos0 >> 4) as u32);
+            }
+            self.rba_last_pos = pos0 + tokens.len();
+        }
         let split_at = std::env::var("OCAK_QWEN4_SPLIT")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -5202,6 +5537,12 @@ impl Qwen4VkExec {
                 let _ = f.flush();
             }
             laps[7] = t_start.elapsed().as_secs_f64(); // GPU ran the rest, logits read back
+            if self.rba_cfg.prof && self.rba_active && bt == 1 {
+                self.rba_prof_steps += 1;
+                if self.rba_prof_steps.is_multiple_of(32) {
+                    self.log_rba_stats("decode");
+                }
+            }
             if let (Some((acc, cnt)), 1) = (&mut self.prof, bt) {
                 for i in 0..8 {
                     acc[i] += laps[i];
@@ -5278,6 +5619,14 @@ impl Qwen4VkExec {
             }
         }
         Ok(())
+    }
+}
+
+impl Drop for Qwen4VkExec {
+    fn drop(&mut self) {
+        if self.rba_cfg.prof && self.rba_active {
+            self.log_rba_stats("final");
+        }
     }
 }
 
@@ -5404,6 +5753,8 @@ impl Executor for Qwen4VkExec {
         let mut cpu = set.cpu;
         self.cpu.swap_state(&mut cpu);
         self.pending_mtp_warm.clear();
+        self.mark_rba_inval(0);
+        self.rba_last_pos = 0;
         Ok(true)
     }
 
@@ -5499,6 +5850,8 @@ impl Executor for Qwen4VkExec {
         self.cpu.reset_state();
         self.cpu.cpu_restore(toks, &[]);
         self.pending_mtp_warm.clear();
+        self.mark_rba_inval(0);
+        self.rba_last_pos = 0;
         Ok(true)
     }
 
@@ -5516,6 +5869,8 @@ impl Executor for Qwen4VkExec {
         self.pending_mtp_warm.clear();
         self.mtp_window.reset();
         self.cpu.reset_state();
+        self.mark_rba_inval(0);
+        self.rba_last_pos = 0;
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
             .map_err(be)?;
@@ -5607,15 +5962,19 @@ impl Executor for Qwen4VkExec {
         if k + 1 >= bt {
             return Ok(());
         }
-        let Some(v) = self.ver.as_ref() else {
+        if self.ver.is_none() {
             return Err(EngineError::Unsupported("no verify state".into()));
-        };
+        }
         let (eps, _) = self.cpu.eps_base();
         let (kh, vh, sd, _) = self.cpu.ssm_dims();
         let vhu = vh as u32;
         let merge_ba = bt < 16 && sd.is_multiple_of(32);
         // The CPU history still holds the rejected verify tokens; an export before the next forward must not see them.
         self.cpu.cpu_drop_last(bt - k - 1);
+        let rollback_pos = self.verify_pos0 + k + 1;
+        self.mark_rba_inval((rollback_pos >> 4) as u32);
+        self.rba_last_pos = rollback_pos;
+        let v = self.ver.as_ref().unwrap();
         let mut rec = self.ctx.try_begin().map_err(be)?;
         let mut li = 0;
         for l in &self.layers {

@@ -247,6 +247,14 @@ pub fn idx_score_slice() -> u32 {
     })
 }
 
+/// Number of token rows allocated for the indexer score scratch at context `cap`, bounded to at most 64 MiB
+/// even at 512k–1M context while keeping `idx_score_slice().min(pb)` rows at shorter contexts.
+pub fn idx_score_rows(cap: usize, kpool: usize, pb: usize) -> usize {
+    let cols = cap / kpool.max(1) + 8;
+    let max_by_mem = ((64usize << 20) / (cols.max(1) * 4)).max(1);
+    (idx_score_slice() as usize).min(pb.max(1)).min(max_by_mem).max(1)
+}
+
 /// Chunkwise-parallel DeltaNet for large prefill batches (deltanet_chunk_128;
 /// env OCAK_DELTANET_CHUNK=1 enables). Reassociates the recurrence within a chunk.
 /// Measured (daemon, 64K-token prefill, adjacent pairs): on 939.6/944.4 vs off

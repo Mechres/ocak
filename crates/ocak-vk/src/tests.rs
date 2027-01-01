@@ -1811,6 +1811,487 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     assert!(err < 2e-3, "max abs difference {err}");
 }
 
+/// RBA GPU bank (`rba_resolve` + `rba_admit`) feeding `attn_sparse` is bit-identical to reading
+/// `kv_cold` directly, even under forced eviction, dirty-page updates, and rollback invalidation.
+#[test]
+fn vk_rba_bank_matches_direct_attn_sparse_bit_exact() {
+    let c = ctx();
+    if !c.has_fp16() {
+        return;
+    }
+    let mut rng = Lcg(91);
+    let (nh, nkv, hd, kpool) = (16usize, 2usize, 256usize, 4usize);
+    let n_pos = 400usize; // 25 pages; bank holds only 12 pages -> forces heavy eviction!
+    let n_pages = n_pos.div_ceil(16) + 1;
+    let n_slots = 12usize;
+    let kv_dim = nkv * hd;
+    let page_words = kv_page_words(nkv, hd);
+    let page_vec4 = (page_words / 4) as u32;
+    let k: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
+    let v: Vec<f32> = (0..n_pos * kv_dim).map(|_| rng.f()).collect();
+    let q: Vec<f32> = (0..2 * nh * hd).map(|_| rng.f()).collect();
+    let pt_id: Vec<u32> = (0..n_pages as u32).collect();
+
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    let b_kv_cold = c.create_gtt_buffer((n_pages * page_words * 4) as u64).unwrap();
+    let b_kv_bank = mk(n_slots * page_words);
+    let b_pt_id = mk(n_pages);
+    let b_pt_vram = mk(n_pages);
+    let b_state = mk(4 + 2 * n_slots);
+    let b_misses = mk(1 + 2 * n_slots);
+    let b_k = mk(k.len());
+    let b_v = mk(v.len());
+    let b_q = mk(q.len());
+    let b_out_ref = mk(2 * nh * hd);
+    let b_out_rba = mk(2 * nh * hd);
+    let top = 16usize;
+    let b_ids = mk(2 * top);
+    let b_cnt = mk(2);
+
+    c.upload(&b_k, 0, bytemuck::cast_slice(&k)).unwrap();
+    c.upload(&b_v, 0, bytemuck::cast_slice(&v)).unwrap();
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+    c.upload(&b_pt_id, 0, bytemuck::cast_slice(&pt_id)).unwrap();
+    c.upload(&b_pt_vram, 0, bytemuck::cast_slice(&vec![u32::MAX; n_pages])).unwrap();
+    c.upload(&b_state, 0, bytemuck::cast_slice(&vec![0u32; 4 + 2 * n_slots])).unwrap();
+
+    // Populate first 380 tokens in kv_cold.
+    let mut rec = c.begin();
+    rec.kv_write_batch(&b_k, 0, &b_v, 0, &b_kv_cold, 0, &b_pt_id, 0, 0, kv_dim as u32, hd as u32, 380);
+    rec.finish_and_wait().unwrap();
+
+    let scale = 1.0 / (hd as f32).sqrt();
+    // Run 5 decode steps across disjoint and overlapping page sets to exercise cold misses,
+    // full cache hits, dirty-page in-place refreshes, and heavy LRU evictions (n_slots = 12).
+    let steps: &[(usize, &[u32])] = &[
+        (380, &[0, 1, 4, 8, 12, 16, 20, 24]),             // 7 unique cold pages + dirty page 23
+        (381, &[0, 1, 4, 8, 12, 16, 20, 24]),             // 100% hit + dirty refresh of page 23!
+        (382, &[40, 44, 48, 52, 56, 60, 64, 68, 72, 76]), // 10 new pages -> forces eviction
+        (383, &[0, 4, 40, 44, 80, 84, 88, 92]),           // mixed hits + misses, n_tail == 0 on page 23
+        (384, &[0, 4, 40, 44, 80, 84, 88, 92, 95]),       // reads block 95 (page 23) written on previous step!
+    ];
+    for &(pos, blks) in steps {
+        let mut ids = vec![0u32; 2 * top];
+        ids[..blks.len()].copy_from_slice(blks);
+        c.upload(&b_ids, 0, bytemuck::cast_slice(&ids)).unwrap();
+        c.upload(&b_cnt, 0, bytemuck::cast_slice(&[blks.len() as u32, 0u32])).unwrap();
+
+        let dirty = (pos >> 4) as u32;
+        let mut rec = c.begin();
+        rec.kv_write(
+            &b_k,
+            (pos * kv_dim) as u64,
+            &b_v,
+            (pos * kv_dim) as u64,
+            &b_kv_cold,
+            0,
+            &b_pt_id,
+            0,
+            pos as u32,
+            kv_dim as u32,
+            hd as u32,
+        );
+        rec.barrier();
+        rec.rba_resolve(
+            &b_ids,
+            &b_cnt,
+            &b_pt_vram,
+            &b_state,
+            &b_misses,
+            pos as u32,
+            1,
+            kpool as u32,
+            top as u32,
+            n_slots as u32,
+            n_pages as u32,
+            dirty,
+            dirty,
+        );
+        rec.barrier();
+        rec.rba_admit(&b_misses, &b_kv_cold, &b_kv_bank, page_vec4, n_slots as u32);
+        rec.barrier();
+        rec.attn_sparse(
+            &b_q,
+            &b_kv_cold,
+            0,
+            &b_pt_id,
+            &b_ids,
+            &b_cnt,
+            &b_out_ref,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos as u32,
+            kpool as u32,
+            top as u32,
+            scale,
+            1,
+        );
+        rec.attn_sparse(
+            &b_q,
+            &b_kv_bank,
+            0,
+            &b_pt_vram,
+            &b_ids,
+            &b_cnt,
+            &b_out_rba,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos as u32,
+            kpool as u32,
+            top as u32,
+            scale,
+            1,
+        );
+        rec.finish_and_wait().unwrap();
+
+        let mut o_ref = vec![0f32; nh * hd];
+        let mut o_rba = vec![0f32; nh * hd];
+        c.download(&b_out_ref, 0, bytemuck::cast_slice_mut(&mut o_ref)).unwrap();
+        c.download(&b_out_rba, 0, bytemuck::cast_slice_mut(&mut o_rba)).unwrap();
+        assert_eq!(o_ref, o_rba, "RBA bank output diverged from direct kv_cold at pos {pos}");
+    }
+
+    // Verify rollback invalidation clears pages >= 15 and keeps pages < 15 mapped.
+    let mut rec = c.begin();
+    rec.rba_invalidate(&b_pt_vram, &b_state, 15, n_slots as u32, n_pages as u32);
+    rec.finish_and_wait().unwrap();
+    let mut pt_after = vec![0u32; n_pages];
+    c.download(&b_pt_vram, 0, bytemuck::cast_slice_mut(&mut pt_after)).unwrap();
+    for (pg, &slot) in pt_after.iter().enumerate().skip(15) {
+        assert_eq!(slot, u32::MAX, "page {pg} should be invalidated");
+    }
+    assert!(pt_after[..15].iter().any(|&s| s != u32::MAX), "lower pages should remain warm");
+
+    // Verify sub-sliced prefill RBA (`rba_resolve_at` + `attn_sparse_rba_from`) under heavy bank
+    // overflow: 4 bank slots over 16 distinct pages across 8 tokens (2 slices of 4) must be bit-exact!
+    let tiny_slots = 4usize;
+    let b_tiny_bank = mk(tiny_slots * page_words);
+    let b_tiny_pt = mk(n_pages);
+    let b_tiny_state = mk(4 + 2 * tiny_slots);
+    let b_tiny_misses = mk(1 + 2 * tiny_slots);
+    c.upload(&b_tiny_pt, 0, bytemuck::cast_slice(&vec![u32::MAX; n_pages])).unwrap();
+    c.upload(&b_tiny_state, 0, bytemuck::cast_slice(&vec![0u32; 4 + 2 * tiny_slots]))
+        .unwrap();
+
+    let batch8 = 8usize;
+    let pos8 = 360usize;
+    let q8: Vec<f32> = (0..batch8 * nh * hd).map(|_| rng.f()).collect();
+    let b_q8 = mk(q8.len());
+    let b_o8_ref = mk(q8.len());
+    let b_o8_rba = mk(q8.len());
+    let top64 = 64usize; // 64 * 4 = 256 bytes per row -> aligned for dispatch_at!
+    let b_ids8 = mk(batch8 * top64);
+    let b_cnt8 = mk(batch8);
+    let mut ids8 = vec![0u32; batch8 * top64];
+    let mut cnt8 = vec![0u32; batch8];
+    for t in 0..batch8 {
+        cnt8[t] = 16;
+        for j in 0..16 {
+            ids8[t * top64 + j] = ((j * 4) + (t % 4)) as u32; // 16 distinct pages > 4 slots!
+        }
+    }
+    c.upload(&b_q8, 0, bytemuck::cast_slice(&q8)).unwrap();
+    c.upload(&b_ids8, 0, bytemuck::cast_slice(&ids8)).unwrap();
+    c.upload(&b_cnt8, 0, bytemuck::cast_slice(&cnt8)).unwrap();
+
+    let mut rec = c.begin();
+    rec.attn_sparse(
+        &b_q8,
+        &b_kv_cold,
+        0,
+        &b_pt_id,
+        &b_ids8,
+        &b_cnt8,
+        &b_o8_ref,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos8 as u32,
+        kpool as u32,
+        top64 as u32,
+        scale,
+        batch8 as u32,
+    );
+    for sub in (0..batch8 as u32).step_by(4) {
+        rec.rba_resolve_at(
+            &b_ids8,
+            &b_cnt8,
+            &b_tiny_pt,
+            &b_tiny_state,
+            &b_tiny_misses,
+            pos8 as u32 + sub,
+            sub,
+            4,
+            kpool as u32,
+            top64 as u32,
+            tiny_slots as u32,
+            n_pages as u32,
+            1,
+            0,
+        );
+        rec.barrier();
+        rec.rba_admit(&b_tiny_misses, &b_kv_cold, &b_tiny_bank, page_vec4, tiny_slots as u32);
+        rec.barrier();
+        rec.attn_sparse_rba_from(
+            &b_q8,
+            &b_tiny_bank,
+            &b_kv_cold,
+            0,
+            &b_tiny_pt,
+            &b_ids8,
+            &b_cnt8,
+            &b_o8_rba,
+            sub,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos8 as u32 + sub,
+            kpool as u32,
+            top64 as u32,
+            scale,
+            4,
+            false,
+        );
+        rec.barrier();
+    }
+    rec.finish_and_wait().unwrap();
+    let mut o8_ref = vec![0f32; batch8 * nh * hd];
+    let mut o8_rba = vec![0f32; batch8 * nh * hd];
+    c.download(&b_o8_ref, 0, bytemuck::cast_slice_mut(&mut o8_ref)).unwrap();
+    c.download(&b_o8_rba, 0, bytemuck::cast_slice_mut(&mut o8_rba)).unwrap();
+    assert_eq!(o8_ref, o8_rba, "sub-sliced RBA prefill with bank overflow must be bit-exact");
+
+    // Verify `bt = 4` speculative verify (`allow_split = true`, `n_splits = 16`) with bank overflow
+    // matches direct `attn_sparse(batch = 4)` bit-for-bit as well.
+    let mut rec = c.begin();
+    rec.attn_sparse(
+        &b_q8,
+        &b_kv_cold,
+        0,
+        &b_pt_id,
+        &b_ids8,
+        &b_cnt8,
+        &b_o8_ref,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos8 as u32,
+        kpool as u32,
+        top64 as u32,
+        scale,
+        4,
+    );
+    rec.rba_resolve_at(
+        &b_ids8,
+        &b_cnt8,
+        &b_tiny_pt,
+        &b_tiny_state,
+        &b_tiny_misses,
+        pos8 as u32,
+        0,
+        4,
+        kpool as u32,
+        top64 as u32,
+        tiny_slots as u32,
+        n_pages as u32,
+        1,
+        0,
+    );
+    rec.barrier();
+    rec.rba_admit(&b_tiny_misses, &b_kv_cold, &b_tiny_bank, page_vec4, tiny_slots as u32);
+    rec.barrier();
+    rec.attn_sparse_rba_from(
+        &b_q8,
+        &b_tiny_bank,
+        &b_kv_cold,
+        0,
+        &b_tiny_pt,
+        &b_ids8,
+        &b_cnt8,
+        &b_o8_rba,
+        0,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos8 as u32,
+        kpool as u32,
+        top64 as u32,
+        scale,
+        4,
+        true,
+    );
+    rec.finish_and_wait().unwrap();
+    let mut o4_ref = vec![0f32; 4 * nh * hd];
+    let mut o4_rba = vec![0f32; 4 * nh * hd];
+    c.download(&b_o8_ref, 0, bytemuck::cast_slice_mut(&mut o4_ref)).unwrap();
+    c.download(&b_o8_rba, 0, bytemuck::cast_slice_mut(&mut o4_rba)).unwrap();
+    assert_eq!(o4_ref, o4_rba, "split-K RBA verify (bt=4) with bank overflow must be bit-exact");
+}
+
+/// `idx_pool_ext` with ring-buffer wrap-around matches linear `idx_pool` bit-for-bit, and the
+/// packed FP16 variant (`idx_pool_f16` + `idx_score_f16`) matches FP32 within FP16 tolerance.
+#[test]
+fn vk_idx_pool_ring_and_f16_matches_linear_f32() {
+    let c = ctx();
+    let mut rng = Lcg(92);
+    let (kpool, dim, n_rot, ih, top) = (4usize, 128usize, 64usize, 4usize, 8usize);
+    let n_blocks = 20usize; // 80 tokens; ring of 32 tokens wraps 2.5 times!
+    let n_tok = n_blocks * kpool;
+    let ring_toks = 32usize;
+    let raw_full: Vec<f32> = (0..n_tok * dim).map(|_| rng.f()).collect();
+    let w: Vec<f32> = (0..dim).map(|_| 0.5 + rng.f().abs()).collect();
+    let pos3: Vec<i32> = (0..n_tok as i32).flat_map(|p| [p, p, p]).collect();
+    let q: Vec<f32> = (0..ih * dim).map(|_| rng.f()).collect();
+
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    let b_raw_lin = mk(raw_full.len());
+    let b_raw_ring = mk(ring_toks * dim);
+    let b_w = mk(dim);
+    let b_p3 = mk(pos3.len());
+    let b_pool_lin = mk(n_blocks * dim);
+    let b_pool_ring = mk(n_blocks * dim);
+    let b_pool_f16 = mk(n_blocks * (dim / 2));
+    let b_q = mk(q.len());
+    let b_score_f32 = mk(n_blocks + 8);
+    let b_score_f16 = mk(n_blocks + 8);
+    let b_ids_f32 = mk(top);
+    let b_ids_f16 = mk(top);
+    let b_cnt = mk(1);
+
+    c.upload(&b_raw_lin, 0, bytemuck::cast_slice(&raw_full)).unwrap();
+    c.upload(&b_w, 0, bytemuck::cast_slice(&w)).unwrap();
+    c.upload(&b_p3, 0, bytemuck::cast_slice(&pos3)).unwrap();
+    c.upload(&b_q, 0, bytemuck::cast_slice(&q)).unwrap();
+
+    // Linear reference over all 20 blocks.
+    let mut rec = c.begin();
+    rec.idx_pool(
+        &b_raw_lin,
+        &b_w,
+        &b_pool_lin,
+        &b_p3,
+        0,
+        n_blocks as u32,
+        kpool as u32,
+        dim as u32,
+        n_rot as u32,
+        1e7,
+        1e-6,
+        [11, 11, 10],
+    );
+    rec.finish_and_wait().unwrap();
+
+    // Stream chunks of 12 tokens into the 32-token ring buffer (wrapping multiple times) and pool
+    // both FP32 and packed FP16 outputs.
+    for start in (0..n_tok).step_by(12) {
+        let len = 12.min(n_tok - start);
+        let r0 = start % ring_toks;
+        let first = len.min(ring_toks - r0);
+        c.upload(
+            &b_raw_ring,
+            (r0 * dim * 4) as u64,
+            bytemuck::cast_slice(&raw_full[start * dim..(start + first) * dim]),
+        )
+        .unwrap();
+        if len > first {
+            c.upload(
+                &b_raw_ring,
+                0,
+                bytemuck::cast_slice(&raw_full[(start + first) * dim..(start + len) * dim]),
+            )
+            .unwrap();
+        }
+        let (b_lo, b_hi) = (start / kpool, (start + len) / kpool);
+        let mut rec = c.begin();
+        rec.idx_pool_ext(
+            &b_raw_ring,
+            &b_w,
+            &b_pool_ring,
+            &b_p3,
+            b_lo as u32,
+            (b_hi - b_lo) as u32,
+            kpool as u32,
+            dim as u32,
+            n_rot as u32,
+            1e7,
+            1e-6,
+            [11, 11, 10],
+            ring_toks as u32,
+            false,
+        );
+        rec.idx_pool_ext(
+            &b_raw_ring,
+            &b_w,
+            &b_pool_f16,
+            &b_p3,
+            b_lo as u32,
+            (b_hi - b_lo) as u32,
+            kpool as u32,
+            dim as u32,
+            n_rot as u32,
+            1e7,
+            1e-6,
+            [11, 11, 10],
+            ring_toks as u32,
+            true,
+        );
+        rec.finish_and_wait().unwrap();
+    }
+
+    let mut p_lin = vec![0f32; n_blocks * dim];
+    let mut p_ring = vec![0f32; n_blocks * dim];
+    c.download(&b_pool_lin, 0, bytemuck::cast_slice_mut(&mut p_lin)).unwrap();
+    c.download(&b_pool_ring, 0, bytemuck::cast_slice_mut(&mut p_ring)).unwrap();
+    assert_eq!(p_lin, p_ring, "ring-buffered idx_pool must be bit-identical to linear idx_pool");
+
+    // Score and select top-8 blocks with FP32 vs FP16 pooled keys.
+    let stride = (n_blocks + 8) as u32;
+    let wscale = 1.0 / (dim as f32).sqrt();
+    let mut rec = c.begin();
+    rec.idx_topk_ext(
+        &b_q,
+        &b_pool_lin,
+        &b_score_f32,
+        &b_ids_f32,
+        &b_cnt,
+        (n_tok - 1) as u32,
+        kpool as u32,
+        top as u32,
+        ih as u32,
+        dim as u32,
+        stride,
+        wscale,
+        1,
+        false,
+    );
+    rec.idx_topk_ext(
+        &b_q,
+        &b_pool_f16,
+        &b_score_f16,
+        &b_ids_f16,
+        &b_cnt,
+        (n_tok - 1) as u32,
+        kpool as u32,
+        top as u32,
+        ih as u32,
+        dim as u32,
+        stride,
+        wscale,
+        1,
+        true,
+    );
+    rec.finish_and_wait().unwrap();
+
+    let mut s32 = vec![0f32; n_blocks];
+    let mut s16 = vec![0f32; n_blocks];
+    c.download(&b_score_f32, 0, bytemuck::cast_slice_mut(&mut s32)).unwrap();
+    c.download(&b_score_f16, 0, bytemuck::cast_slice_mut(&mut s16)).unwrap();
+    let max_err = s32.iter().zip(&s16).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    assert!(max_err < 1e-2, "FP16 pooled indexer score max diff {max_err} too large");
+}
+
 /// Qwen4's sparse attention at depth: 2048 selected keys per token out of 12K.
 #[test]
 #[ignore = "benchmark"]
