@@ -731,6 +731,22 @@ pub fn openai_to_chat(messages: &[Value], tools: &[ToolDef], dialect: ToolDialec
     out
 }
 
+/// `system` without the line that Claude Code puts before its instructions, `x-anthropic-billing-header: cc_version=..;
+/// cc_entrypoint=..;`. Anthropic's API removes it too. It changes with the conversation (before v2.1.181 with every
+/// request), so no prompt would begin like an earlier one. Text that is more than these fields stays.
+fn without_billing_header(system: &str) -> &str {
+    let (line, rest) = system.split_once('\n').unwrap_or((system, ""));
+    let fields = line.trim_end().strip_prefix("x-anthropic-billing-header: ");
+    let is_header = fields
+        .and_then(|f| f.strip_suffix(';'))
+        .is_some_and(|f| f.starts_with("cc_version=") && f.split("; ").all(|p| p.contains('=') && !p.contains(char::is_whitespace)));
+    if is_header {
+        rest
+    } else {
+        system
+    }
+}
+
 pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], tools: &[ToolDef], dialect: ToolDialect) -> Vec<ChatMessage> {
     let mut out = Vec::new();
     if let Some(sys) = system {
@@ -744,6 +760,7 @@ pub fn anthropic_messages_to_chat(system: Option<&Value>, messages: &[Value], to
                 .join("\n"),
             _ => String::new(),
         };
+        let s = without_billing_header(&s);
         if !s.is_empty() {
             out.push(ChatMessage::new("system", s));
         }
@@ -2510,6 +2527,51 @@ mod tests {
             parameters: json!({"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}}),
             strict: false,
         }]
+    }
+
+    #[test]
+    fn claude_code_billing_header_is_not_in_the_prompt() {
+        let chat = |system: Value, user: &str| -> Vec<(String, String)> {
+            anthropic_messages_to_chat(Some(&system), &[json!({"role": "user", "content": user})], &[], ToolDialect::Hermes)
+                .into_iter()
+                .map(|m| (m.role, m.content))
+                .collect()
+        };
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let without = chat(json!([text("You are Claude Code."), text("Be brief.")]), "Hi");
+        assert_eq!(without[0].1, "You are Claude Code.\nBe brief.");
+        let headers = [
+            "x-anthropic-billing-header: cc_version=2.1.358.b9e; cc_entrypoint=cli;",
+            "x-anthropic-billing-header: cc_version=2.1.358.589; cc_entrypoint=cli;",
+            "x-anthropic-billing-header: cc_version=2.1.101.e51; cc_entrypoint=sdk-cli; cch=a5145;",
+        ];
+        for h in headers {
+            // A block of its own, as Claude Code sends it, and in one string.
+            assert_eq!(
+                chat(json!([text(h), text("You are Claude Code."), text("Be brief.")]), "Hi"),
+                without
+            );
+            assert_eq!(chat(json!(format!("{h}\nYou are Claude Code.\nBe brief.")), "Hi"), without);
+            // Nothing else: no system message.
+            assert_eq!(chat(json!([text(h)]), "Hi"), [("user".to_string(), "Hi".to_string())]);
+            // Later in the instructions, or from the user, it is text.
+            let later = chat(json!([text("Explain this line:"), text(h)]), h);
+            assert_eq!(later[0].1, format!("Explain this line:\n{h}"));
+            assert_eq!(later[1].1, h);
+        }
+        for kept in [
+            "x-anthropic-billing-header",
+            "x-anthropic-billing-header: what is it for?",
+            "x-anthropic-billing-header: cc_version=2.1.358; is the line to explain;",
+            "x-anthropic-billing-header: cc_version=2.1.358; cc_entrypoint=cli; You are Claude Code.",
+            "The x-anthropic-billing-header: cc_version=2.1.358; line changes.",
+        ] {
+            assert_eq!(chat(json!(kept), "Hi")[0].1, kept);
+            assert_eq!(
+                chat(json!([text(kept), text("Be brief.")]), "Hi")[0].1,
+                format!("{kept}\nBe brief.")
+            );
+        }
     }
 
     #[test]
