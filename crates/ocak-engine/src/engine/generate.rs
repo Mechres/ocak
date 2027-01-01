@@ -775,7 +775,7 @@ impl NativeEngine {
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(2)
+                .unwrap_or(if self.native_mtp { 3 } else { 2 })
                 .clamp(1, max_d)
                 .min(self.verify_cap.max(1))
         } else {
@@ -979,7 +979,7 @@ impl NativeEngine {
             let ema_thresh = std::env::var("OCAK_MTP_EMA_THRESH")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
-                .unwrap_or(if self.native_mtp { 0.65 } else { 0.5 });
+                .unwrap_or(0.5);
             let want = if chain_ema >= ema_thresh || mtp_step % 16 == 0 {
                 n_drafts
             } else {
