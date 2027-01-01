@@ -7,6 +7,8 @@
 //! - Hybrid VRAM+RAM MoE: dense/attention/loop/output + `gpu_moe` expert layers on Vulkan, rest zero-copy `mmap` CPU.
 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
+use crate::expert_cache::ExpertCache;
+use crate::expert_disk::DiskIo;
 use crate::seq_store::{RowSeq, SeqSet, SeqShape, SeqStore, PAGE_TOKENS};
 use ocak_gguf::{quant::dequantize_row, GgmlType, GgufFile};
 use ocak_vk::{Buffer, VkContext, WType};
@@ -43,19 +45,31 @@ struct MoEExps {
     gpu_dn: Option<(Buffer, WType)>,
     /// Expert tensors live in host memory (GTT) because VRAM ran out.
     gtt: bool,
+    /// Not even there: read from the model file (`InklingExec::disk`), the buffers above are empty stand-ins. `gtt` is set too.
+    on_disk: bool,
     /// LRU cache of some of this layer's experts in VRAM (decode reads these instead of host memory).
     cache: Option<ExpertCache>,
     /// Neutrino-2's trellis-coded gate-up and down experts, instead of the tensors above.
     packed: Option<[Trellis; 2]>,
 }
 
-/// VRAM cache of `slots` experts of one layer: gate-up and down slices stacked by slot, plus the LRU state
-/// that `moe_cache_resolve` maintains on the GPU.
-struct ExpertCache {
-    gu: Buffer,
-    dn: Buffer,
-    state: Buffer,
-    slots: u32,
+/// A layer's routed expert tensors, in the order of its `ExpertCache` buffers.
+const EXPERT_TENSORS: [&str; 2] = ["ffn_gate_up_exps.weight", "ffn_down_exps.weight"];
+
+/// `InklingExec::layers_after`. The first pass over the core `a..b` and the layers after it are numbered as they are, later
+/// passes over the core from `n_phys` on.
+fn layers_after(il: usize, (a, b): (usize, usize), n_phys: usize, n_passes: usize) -> impl Iterator<Item = usize> {
+    let extra = n_passes.saturating_sub(1) * (b - a);
+    let at = match il {
+        _ if il < b => il,
+        _ if il < n_phys => il + extra,
+        _ => b + il - n_phys,
+    };
+    (at + 1..n_phys + extra).map(move |t| match t {
+        _ if t < b => t,
+        _ if t < b + extra => a + (t - b) % (b - a),
+        _ => t - extra,
+    })
 }
 
 /// Tokens per batched-prefill chunk.
@@ -368,6 +382,8 @@ pub struct InklingExec {
     gpu_sum: Option<Buffer>,
     gpu_moe_count: usize,
     cpu_moe_count: usize,
+    /// Experts read from the model file (`OCAK_EXPERT_DISK_CACHE`).
+    disk: std::sync::Mutex<Option<DiskIo>>,
     gpu_pipe: Option<InklingGpuState>,
     /// Batched-prefill buffers, allocated on first use (None if allocation failed).
     batch: Option<InklingBatch>,
@@ -792,6 +808,7 @@ impl InklingExec {
                     gpu_gu: None,
                     gpu_dn: None,
                     gtt: false,
+                    on_disk: false,
                     cache: None,
                     packed: packed_exps,
                 },
@@ -898,6 +915,15 @@ impl InklingExec {
             n_expert_used,
             max_total,
         );
+        let disk = match &vk {
+            Some(c) if packed.is_none() => {
+                let name = |i: usize, s: &str| format!("blk.{i}.{s}");
+                let outside = &moe_order[resident_layers.min(n_phys)..];
+                let can = cache_slots >= n_expert_used && n_expert <= 256;
+                DiskIo::open(c, &g, (n_phys, n_expert_used, n_expert), &name, &EXPERT_TENSORS, outside, can)?
+            }
+            _ => None,
+        };
         // Host memory for experts on a discrete card; layers past it run on the CPU.
         let mut gtt_left = vk.as_ref().filter(|c| !crate::gpu_mem::is_uma(c)).map_or(u64::MAX, |c| {
             let free = match crate::gpu_mem::amd_telemetry(c) {
@@ -946,6 +972,11 @@ impl InklingExec {
                             cpu_moe_count += 1;
                             (None, None)
                         }
+                    } else if disk.is_some() {
+                        let stand_in = || c.create_device_buffer(64).map_err(|e| EngineError::Backend(e.to_string()));
+                        gpu_moe_count += 1;
+                        (ex.gtt, ex.on_disk) = (true, true);
+                        (Some((stand_in()?, wt_gu)), Some((stand_in()?, wt_dn)))
                     } else if let Some((b_gu, b_dn)) = to_gtt(c) {
                         gpu_moe_count += 1;
                         ex.gtt = true;
@@ -960,32 +991,18 @@ impl InklingExec {
                 };
             ex.gpu_gu = gpu_gu;
             ex.gpu_dn = gpu_dn;
-            if let (true, Some(c), Some((b_gu, _)), Some((b_dn, _))) = (ex.gtt && cache_slots > 0, vk.as_ref(), &ex.gpu_gu, &ex.gpu_dn) {
-                let _ = (b_gu, b_dn);
-                if ex.gu_stride % 16 == 0 && ex.dn_stride % 16 == 0 {
-                    let n = cache_slots;
-                    let st_words = 1 + n_expert + 2 * n + 2;
-                    if let (Ok(gu), Ok(dn), Ok(state)) = (
-                        c.create_device_buffer((n * ex.gu_stride) as u64),
-                        c.create_device_buffer((n * ex.dn_stride) as u64),
-                        c.create_device_buffer((st_words * 4) as u64),
-                    ) {
-                        c.upload(&state, 0, &vec![0u8; st_words * 4])
-                            .map_err(|e| EngineError::Backend(e.to_string()))?;
-                        ex.cache = Some(ExpertCache {
-                            gu,
-                            dn,
-                            state,
-                            slots: n as u32,
-                        });
-                    }
-                }
+            if let Some(c) = vk.as_ref().filter(|_| ex.gtt && cache_slots > 0) {
+                ex.cache = ExpertCache::new(c, &[ex.gu_stride as u64, ex.dn_stride as u64], n_expert, cache_slots);
+            }
+            if ex.on_disk && ex.cache.is_none() {
+                return Err(EngineError::Backend("expert disk mode: no VRAM left for the expert caches".into()));
             }
         }
         if cache_slots > 0 && packed.is_none() {
             let cached = phys.iter().filter(|p| p.exps.cache.is_some()).count();
+            let from = if disk.is_some() { "the model file" } else { "host memory" };
             eprintln!(
-                "ocak: inkling expert cache: {cached} layers with {cache_slots} of {n_expert} experts in VRAM, {resident_layers} layers fully resident"
+                "ocak: inkling expert cache: {cached} layers with {cache_slots} of {n_expert} experts in VRAM, the others from {from}; {resident_layers} layers fully resident"
             );
         }
 
@@ -1265,6 +1282,7 @@ impl InklingExec {
             gpu_sum,
             gpu_moe_count,
             cpu_moe_count,
+            disk: std::sync::Mutex::new(disk),
             gpu_pipe,
             batch: None,
             batch_tried: false,
@@ -1770,7 +1788,7 @@ impl InklingExec {
         tau: f32,
         blk_count: &mut u32,
         loop_idx: Option<usize>,
-    ) {
+    ) -> Result<(), EngineError> {
         let p = &self.phys[ip];
         let gph = &gp.phys[ip];
         let ne = self.n_embd as u32;
@@ -2115,28 +2133,17 @@ impl InklingExec {
             // using the real expert ids.
             let (b_gu, b_dn, mm_ids) = match &p.exps.cache {
                 Some(cache) => {
-                    rec.moe_cache_resolve(
-                        &gp.top_ids,
-                        &cache.state,
-                        &gp.cache_slot_ids,
-                        &gp.cache_misses,
-                        n_used,
-                        self.n_expert as u32,
-                        cache.slots,
-                    );
-                    rec.barrier();
-                    rec.moe_cache_fill(
-                        &gp.cache_misses,
-                        b_gu,
-                        &cache.gu,
-                        b_dn,
-                        &cache.dn,
-                        (p.exps.gu_stride / 16) as u32,
-                        (p.exps.dn_stride / 16) as u32,
-                        n_used,
-                    );
-                    rec.barrier();
-                    (&cache.gu, &cache.dn, &gp.cache_slot_ids)
+                    let slices = [p.exps.gu_stride as u64, p.exps.dn_stride as u64];
+                    let (ids, slots, misses) = (&gp.top_ids, &gp.cache_slot_ids, &gp.cache_misses);
+                    let n_exp = self.n_expert as u32;
+                    if p.exps.on_disk {
+                        let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+                        let io = io.as_mut().expect("disk layer without its store");
+                        io.lookup(rec, ip, cache, (ids, 0, n_used), slots, misses, n_exp, &slices)?;
+                    } else {
+                        cache.record(rec, ids, slots, misses, n_used, n_exp, &[b_gu, b_dn], &slices);
+                    }
+                    (&cache.bufs[0], &cache.bufs[1], &gp.cache_slot_ids)
                 }
                 None => (b_gu, b_dn, &gp.top_ids),
             };
@@ -2207,6 +2214,7 @@ impl InklingExec {
         rec.barrier();
         rec.add(&gp.cur, 0, &gp.ffn_inp, 0, ne);
         rec.barrier();
+        Ok(())
     }
 }
 
@@ -2484,6 +2492,7 @@ impl InklingExec {
             eprintln!("ocak: inkling batched prefill buffers unavailable; using per-token prefill");
             return false;
         };
+        let on_disk = self.phys.iter().any(|p| p.exps.on_disk);
         // Staging for GTT-resident experts (sized for the largest such layer).
         let (mut gu_max, mut dn_max) = (0u64, 0u64);
         for p in self.phys.iter().filter(|p| p.exps.gtt) {
@@ -2495,6 +2504,9 @@ impl InklingExec {
         if gu_max > 0 {
             if let (Ok(a), Ok(b)) = (c.create_device_buffer(gu_max), c.create_device_buffer(dn_max)) {
                 bb.stage = Some((a, b));
+            } else if on_disk {
+                eprintln!("ocak: no VRAM to stage inkling experts from the model file; using per-token prefill");
+                return false;
             } else {
                 eprintln!("ocak: no VRAM for inkling expert staging; GTT experts are read over PCIe during prefill");
             }
@@ -2517,7 +2529,7 @@ impl InklingExec {
         blk_count: &mut u32,
         loop_idx: Option<usize>,
         verify: Option<&InklingVerify>,
-    ) {
+    ) -> Result<bool, EngineError> {
         let p = &self.phys[ip];
         let gph = &gp.phys[ip];
         let ne = self.n_embd as u32;
@@ -2938,6 +2950,7 @@ impl InklingExec {
             self.exp_w_scale,
             b,
         );
+        let mut waited = false;
         if let Some((pk, scratch)) = packed {
             rec.barrier();
             rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
@@ -2960,7 +2973,22 @@ impl InklingExec {
         } else {
             let (b_gu, wt_gu) = p.exps.gpu_gu.as_ref().unwrap();
             let (b_dn, wt_dn) = p.exps.gpu_dn.as_ref().unwrap();
+            let group = |rec: &mut ocak_vk::Recorder<'_>| {
+                rec.barrier();
+                rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
+                rec.barrier();
+            };
             let (gu_buf, dn_buf) = match &bb.stage {
+                Some((sg, sd)) if p.exps.on_disk => {
+                    group(rec);
+                    let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+                    let (io, vk) = io.as_mut().zip(self.vk.as_ref()).expect("disk layer without its store");
+                    let slices = [p.exps.gu_stride as u64, p.exps.dn_stride as u64];
+                    let counts = (&bb.moe_list, self.n_expert);
+                    io.stage(vk, rec, ip, &mut self.layers_after(il), b, counts, &[sg, sd], &slices)?;
+                    waited = true;
+                    (sg, sd)
+                }
                 Some((sg, sd))
                     if p.exps.gtt
                         && b >= 32
@@ -2975,9 +3003,9 @@ impl InklingExec {
                 }
                 _ => (b_gu, b_dn),
             };
-            rec.barrier();
-            rec.moe_group(&bb.top_ids, &bb.moe_list, b * nu, n_exp, b);
-            rec.barrier();
+            if !waited {
+                group(rec);
+            }
             let ok_gu = rec.qmm_grouped(
                 *wt_gu,
                 gu_buf,
@@ -3075,6 +3103,12 @@ impl InklingExec {
         rec.barrier();
         rec.add(&bb.cur, 0, &bb.ffn_inp, 0, n);
         rec.barrier();
+        Ok(waited)
+    }
+
+    /// The layers that run after pass `il` (see `record_layer_gpu_batch`), in order.
+    fn layers_after(&self, il: usize) -> impl Iterator<Item = usize> {
+        layers_after(il, (self.core_start, self.core_end), self.n_phys, self.n_passes)
     }
 
     /// Batched GPU prefill of up to `pb` tokens at positions pos0..
@@ -3138,7 +3172,9 @@ impl InklingExec {
         let mut passes_recorded = 0usize;
         macro_rules! layer {
             ($il:expr, $ip:expr, $loop_idx:expr) => {{
-                self.record_layer_gpu_batch(&mut rec, gp, bb, $il, $ip, &seqs, nb, &mut blk_count, $loop_idx, logs);
+                if self.record_layer_gpu_batch(&mut rec, gp, bb, $il, $ip, &seqs, nb, &mut blk_count, $loop_idx, logs)? {
+                    passes_recorded = 0;
+                }
                 passes_recorded += 1;
                 if nb > INK_DRAFTS + 1 && passes_recorded >= self.pacer.layers(nb, pos0 + nb) {
                     let t0 = std::time::Instant::now();
@@ -3435,13 +3471,19 @@ fn hists(s: &SeqSet) -> [&Buffer; 4] {
 type Verified<T> = Option<(Vec<T>, Vec<Vec<f32>>)>;
 
 impl Executor for InklingExec {
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        if let Some(io) = self.disk.get_mut().unwrap_or_else(|e| e.into_inner()) {
+            io.adapt_memory();
+        }
+        Ok(())
+    }
+
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let c = self.vk.as_ref()?;
         let mut t = crate::expert_cache::CacheTotals::default();
         let mut any = false;
         for ca in self.phys.iter().filter_map(|p| p.exps.cache.as_ref()) {
-            let bytes = (ca.gu.size() + ca.dn.size()) / ca.slots.max(1) as u64;
-            t.add(crate::expert_cache::read_counters(c, &ca.state, self.n_expert, ca.slots), bytes);
+            ca.add_to(&mut t, c, self.n_expert);
             any = true;
         }
         any.then_some(t)
@@ -3851,7 +3893,7 @@ impl InklingExec {
 
             // Prelude: 0..core_start
             for il in 0..self.core_start {
-                self.record_layer_gpu(&mut rec, gp, il, il, pos, tau, &mut blk_count, None);
+                self.record_layer_gpu(&mut rec, gp, il, il, pos, tau, &mut blk_count, None)?;
             }
             // Save prelude state
             rec.copy(&gp.cur, 0, &gp.prelude_cur, 0, ne);
@@ -3883,7 +3925,7 @@ impl InklingExec {
                         self.n_phys + (pass - 1) * (self.core_end - self.core_start) + (ip - self.core_start)
                     };
                     if pass == 0 {
-                        self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, None);
+                        self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, None)?;
                     } else {
                         let li = ip - self.core_start;
                         rec.inkling_mix(
@@ -3897,7 +3939,7 @@ impl InklingExec {
                             4,
                         );
                         rec.barrier();
-                        self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, Some(li));
+                        self.record_layer_gpu(&mut rec, gp, il, ip, pos, tau, &mut blk_count, Some(li))?;
                     }
                 }
             }
@@ -3908,7 +3950,7 @@ impl InklingExec {
                 rec.barrier();
             }
             for il in self.core_end..self.n_phys {
-                self.record_layer_gpu(&mut rec, gp, il, il, pos, tau, &mut blk_count, None);
+                self.record_layer_gpu(&mut rec, gp, il, il, pos, tau, &mut blk_count, None)?;
             }
 
             // Output mix + norm + lm_head
@@ -4176,5 +4218,22 @@ mod tests {
             e.forward(seqs[1][lens[1] + i], lens[1] + i, &[], out).unwrap();
             assert!(e.logits() == want[1][i + 1], "after parking, step {i}");
         }
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::layers_after;
+
+    #[test]
+    fn layers_to_read_ahead_follow_the_loop() {
+        // Layers 0 1 | 2 3 | 4 5, the core three times: passes 2 3, 6 7, 8 9.
+        let after = |il| layers_after(il, (2, 4), 6, 3).collect::<Vec<_>>();
+        assert_eq!(after(0), [1, 2, 3, 2, 3, 2, 3, 4, 5]);
+        assert_eq!(after(3), [2, 3, 2, 3, 4, 5]);
+        assert_eq!(after(6), [3, 2, 3, 4, 5]);
+        assert_eq!(after(9), [4, 5]);
+        assert_eq!(after(4), [5]);
+        assert!(after(5).is_empty());
     }
 }

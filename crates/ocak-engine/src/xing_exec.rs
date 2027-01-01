@@ -3,6 +3,8 @@
 //! - Multi-head Latent Attention (MLA) with YaRN RoPE & absorbed wk_b/wv_b (576-float KV/token)
 //! - 64-expert / 4-active MoE + shared expert with configurable `n_cpu_moe` offload for 12 GiB VRAM
 use crate::exec::{EngineError, Executor, Out};
+#[cfg(feature = "vulkan")]
+use crate::expert_disk::DiskIo;
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
@@ -13,6 +15,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 const XING_PREFILL_BATCH: usize = 1024;
+/// A layer's routed expert tensors, in the order of its `ExpertCache` buffers.
+#[cfg(feature = "vulkan")]
+const EXPERT_TENSORS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 /// Most drafted tokens checked in one pass.
 const XING_MAX_DRAFTS: usize = 12;
 /// Most layers per queue submit in batched prefill; `SubmitPacer` lowers it as the context grows.
@@ -199,6 +204,8 @@ pub(crate) struct VkMat {
     slice_bytes: u64,
     /// Lives in host-visible system memory (GTT) because VRAM ran out.
     in_gtt: bool,
+    /// Experts read from the model file (`XingExec::disk`): `buf` is an empty stand-in.
+    on_disk: bool,
 }
 
 #[cfg(feature = "vulkan")]
@@ -229,6 +236,7 @@ fn try_upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Option
         m,
         slice_bytes,
         in_gtt: false,
+        on_disk: false,
     })
 }
 
@@ -247,6 +255,21 @@ fn try_upload_mat_gtt(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -> Op
         m,
         slice_bytes,
         in_gtt: true,
+        on_disk: false,
+    })
+}
+
+/// Stands for experts that stay in the model file.
+#[cfg(feature = "vulkan")]
+fn disk_mat(ctx: &Arc<VkContext>, ti: &TensorInfo) -> Option<VkMat> {
+    Some(VkMat {
+        buf: ctx.create_device_buffer(64).ok()?,
+        ty: WType::from_ggml(ti.ty).ok()?,
+        k: ti.ne[0] as u32,
+        m: ti.ne[1] as u32,
+        slice_bytes: ti.row_bytes() as u64 * ti.ne[1],
+        in_gtt: false,
+        on_disk: true,
     })
 }
 
@@ -304,6 +327,7 @@ pub(crate) fn upload_wk_t(ctx: &Arc<VkContext>, g: &GgufFile, ti: &TensorInfo) -
         m: (nh * cols) as u32,
         slice_bytes: (bytes.len() / nh) as u64,
         in_gtt,
+        on_disk: false,
     })
 }
 
@@ -522,6 +546,9 @@ pub struct XingExec {
     /// per layer instead of having every matmul tile read host memory over PCIe.
     #[cfg(feature = "vulkan")]
     moe_stage: Option<[Buffer; 3]>,
+    /// Experts read from the model file (`OCAK_EXPERT_DISK_CACHE`).
+    #[cfg(feature = "vulkan")]
+    disk: Option<DiskIo>,
     /// `OCAK_EXPERT_TRACE=<file>`: appends the routed expert ids of every decoded token (one byte each,
     /// layer-major over the MoE layers) to the file, for measuring routing skew.
     #[cfg(feature = "vulkan")]
@@ -612,6 +639,17 @@ impl XingExec {
                 }
             }
             _ => None,
+        };
+
+        #[cfg(feature = "vulkan")]
+        let disk = match &vk {
+            Some(c) => {
+                let sizes = (cfg.n_layer, cfg.n_used, cfg.n_expert);
+                let name = |i: usize, s: &str| format!("blk.{i}.{s}");
+                let can = moe_stage.is_some() && cache_slots >= cfg.n_used && cfg.n_expert <= 256;
+                DiskIo::open(c, &g, sizes, &name, &EXPERT_TENSORS, &moe_indices[gpu_moe_target..], can)?
+            }
+            None => None,
         };
 
         // Unabsorbed long-prompt prefill attention: Xing (192/128) and DeepSeek2/GLM-4.7-Flash (256/256) MLA shapes.
@@ -733,6 +771,8 @@ impl XingExec {
                                     try_upload_mat_gtt(c, &g, &down_exps),
                                 )
                             }
+                        } else if disk.is_some() {
+                            (disk_mat(c, &gate_exps), disk_mat(c, &up_exps), disk_mat(c, &down_exps))
                         } else {
                             moe_in_gtt += 1;
                             (
@@ -760,11 +800,15 @@ impl XingExec {
                 }
                 #[cfg(feature = "vulkan")]
                 let vk_cache = match (&vk, &vk_gate_exps, &vk_up_exps, &vk_down_exps) {
-                    (Some(c), Some(a), Some(b), Some(d)) if cache_slots > 0 && a.in_gtt && b.in_gtt && d.in_gtt => {
+                    (Some(c), Some(a), Some(b), Some(d)) if cache_slots > 0 && [a, b, d].iter().all(|w| w.in_gtt || w.on_disk) => {
                         crate::expert_cache::ExpertCache::new(c, &[a.slice_bytes, b.slice_bytes, d.slice_bytes], cfg.n_expert, cache_slots)
                     }
                     _ => None,
                 };
+                #[cfg(feature = "vulkan")]
+                if vk_cache.is_none() && vk_gate_exps.as_ref().is_some_and(|w| w.on_disk) {
+                    return Err(EngineError::Backend("expert disk mode: no VRAM left for the expert caches".into()));
+                }
                 XingFfn::Moe {
                     gate_inp,
                     exp_probs_b,
@@ -826,10 +870,14 @@ impl XingExec {
             });
         }
 
-        if moe_in_gtt > 0 || cpu_moe_placed > 0 {
+        #[cfg(feature = "vulkan")]
+        let on_disk = if disk.is_some() { moe_indices.len() - gpu_moe_target } else { 0 };
+        #[cfg(not(feature = "vulkan"))]
+        let on_disk = 0;
+        if moe_in_gtt + cpu_moe_placed + on_disk > 0 {
             eprintln!(
-                "ocak: xing MoE expert layers: {} in VRAM, {moe_in_gtt} in host memory (GTT), {cpu_moe_placed} on CPU",
-                gpu_moe_placed - moe_in_gtt.min(gpu_moe_placed)
+                "ocak: xing MoE expert layers: {} in VRAM, {moe_in_gtt} in host memory (GTT), {on_disk} on disk, {cpu_moe_placed} on CPU",
+                gpu_moe_placed - (moe_in_gtt + on_disk).min(gpu_moe_placed)
             );
         }
         let embd = req(&g, "token_embd.weight")?;
@@ -1071,6 +1119,8 @@ impl XingExec {
             #[cfg(feature = "vulkan")]
             moe_stage,
             #[cfg(feature = "vulkan")]
+            disk,
+            #[cfg(feature = "vulkan")]
             expert_trace,
             #[cfg(feature = "vulkan")]
             cache_slot_ids,
@@ -1224,6 +1274,14 @@ impl XingExec {
 }
 
 impl Executor for XingExec {
+    #[cfg(feature = "vulkan")]
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        if let Some(io) = &mut self.disk {
+            io.adapt_memory();
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "vulkan")]
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let c = self.vk.as_ref()?;
@@ -1923,7 +1981,11 @@ impl XingExec {
                         // One group of tokens at a time: the next lookup may evict this one's experts.
                         for t0 in (0..batch).step_by(step as usize) {
                             let n = step.min(batch - t0);
-                            if let Some(((cache, slot_ids), misses)) = cached {
+                            if let (Some(((cache, slot_ids), misses)), Some(io), true) = (cached, &mut self.disk, vg.on_disk) {
+                                let (ids, n_exp) = ((&gp.top_ids, t0 * n_used, n * n_used), c.n_expert as u32);
+                                let slices = [vg.slice_bytes, vu.slice_bytes, vd.slice_bytes];
+                                io.lookup(&mut rec, li, cache, ids, slot_ids, misses, n_exp, &slices)?;
+                            } else if let Some(((cache, slot_ids), misses)) = cached {
                                 cache.record_at(
                                     &mut rec,
                                     &gp.top_ids,
@@ -1992,14 +2054,27 @@ impl XingExec {
                             }
                             _ => None,
                         };
+                        if grouped {
+                            rec.barrier();
+                            rec.moe_group(&gp.top_ids, &gp.moe_list, batch * n_used, n_exp, batch);
+                            rec.barrier();
+                        }
+                        let staged = match (&mut self.disk, &self.moe_stage) {
+                            (Some(io), Some([a, b, d])) if vg.on_disk => {
+                                let slices = [vg.slice_bytes, vu.slice_bytes, vd.slice_bytes];
+                                let counts = (&gp.moe_list, c.n_expert);
+                                io.stage(c_vk, &mut rec, li, &mut (li + 1..c.n_layer), batch, counts, &[a, b, d], &slices)?;
+                                // That waited for everything before it.
+                                submitted = li;
+                                Some([a, b, d])
+                            }
+                            _ => staged,
+                        };
                         let (wg_buf, wu_buf, wd_buf) = match staged {
                             Some([a, b, d]) => (a, b, d),
                             None => (&vg.buf, &vu.buf, &vd.buf),
                         };
                         if grouped {
-                            rec.barrier();
-                            rec.moe_group(&gp.top_ids, &gp.moe_list, batch * n_used, n_exp, batch);
-                            rec.barrier();
                             rec.qmm_grouped(
                                 vg.ty,
                                 wg_buf,
@@ -2461,7 +2536,11 @@ impl XingExec {
                         );
                         // Host-resident experts decode through the VRAM cache.
                         let cached = vk_cache.as_ref().zip(self.cache_slot_ids.as_ref()).zip(self.cache_misses.as_ref());
-                        if let Some(((cache, slot_ids), misses)) = cached {
+                        if let (Some(((cache, slot_ids), misses)), Some(io), true) = (cached, &mut self.disk, vg.on_disk) {
+                            let (ids, n_exp) = ((&gp.top_ids, 0, n_used), c.n_expert as u32);
+                            let slices = [vg.slice_bytes, vu.slice_bytes, vd.slice_bytes];
+                            io.lookup(&mut rec, li, cache, ids, slot_ids, misses, n_exp, &slices)?;
+                        } else if let Some(((cache, slot_ids), misses)) = cached {
                             cache.record(
                                 &mut rec,
                                 &gp.top_ids,

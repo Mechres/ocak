@@ -979,7 +979,7 @@ impl NemotronHVkExec {
                                     let slices: Vec<u64> = slices.into_iter().flatten().collect();
                                     let last = c.n_layer - usize::from(!need_last_ffn);
                                     let counts = (&self.b.moe_list, n_exp as usize);
-                                    io.stage(&self.ctx, &mut rec, (li, last), bt, counts, &dst, &slices)?;
+                                    io.stage(&self.ctx, &mut rec, li, &mut (li + 1..last), bt, counts, &dst, &slices)?;
                                     bufs = (dst[0], gate_exps.as_ref().map(|_| dst[1]), dst[dst.len() - 1]);
                                     // That waited for everything before it.
                                     paced_layers = 0;
@@ -1020,9 +1020,7 @@ impl NemotronHVkExec {
                                 for t0 in (0..bt).step_by(group as usize) {
                                     let t1 = (t0 + group).min(bt);
                                     let count = (t1 - t0) * n_used;
-                                    rec.moe_cache_resolve_at(ids, t0 * n_used, &cc.state, slots, misses, count, n_exp, cc.slots);
-                                    rec.barrier();
-                                    io.fill(&mut rec, li, cc, misses, count, &slices)?;
+                                    io.lookup(&mut rec, li, cc, (ids, t0 * n_used, count), slots, misses, n_exp, &slices)?;
                                     let up = (up_exps, *u_slice, &cc.bufs[0], &self.b.e_up);
                                     let gate = gate_exps.as_ref().map(|(w, slice)| (w, *slice, &cc.bufs[1], &self.b.e_gate));
                                     for (w, slice, src, y) in [Some(up), gate].into_iter().flatten() {

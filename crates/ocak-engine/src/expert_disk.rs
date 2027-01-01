@@ -96,6 +96,39 @@ pub(crate) struct DiskIo {
 }
 
 impl DiskIo {
+    /// The store for the experts of `layers`, all those outside VRAM, if they are to be read from the file. `can`: the model
+    /// has room for the caches and the staging buffers. The other arguments as for `new`.
+    pub(crate) fn open(
+        ctx: &Arc<VkContext>,
+        g: &GgufFile,
+        sizes: (usize, usize, usize),
+        name: &dyn Fn(usize, &str) -> String,
+        tensors: &[&str],
+        layers: &[usize],
+        can: bool,
+    ) -> Result<Option<Self>, EngineError> {
+        let all = layers
+            .iter()
+            .flat_map(|&i| tensors.iter().filter_map(move |s| g.tensor(&name(i, s))));
+        let all: Vec<&ocak_gguf::TensorInfo> = all.collect();
+        let in_host: u64 = all.iter().map(|t| t.n_bytes).sum();
+        let free = crate::gpu_mem::free_host_visible(ctx).saturating_sub(crate::gpu_mem::host_reserve(1536));
+        let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
+        if in_host == 0 || ctx.is_integrated() || !DiskMode::from_env().wants(in_host, free, ram) {
+            return Ok(None);
+        }
+        let grouped = |t: &&ocak_gguf::TensorInfo| {
+            ocak_vk::WType::from_ggml(t.ty).is_ok_and(ocak_vk::has_tiled_qmm)
+                && t.ne[0].is_multiple_of(32)
+                && (t.n_bytes / t.ne[2].max(1)).is_multiple_of(16)
+        };
+        if !can || !all.iter().all(grouped) || !ctx.try_begin().is_ok_and(|r| r.can_split()) {
+            eprintln!("ocak: expert disk mode is not possible here (too little free VRAM, or the driver)");
+            return Ok(None);
+        }
+        Self::new(ctx, g, sizes, name, tensors, layers, 0..0, None).map(Some)
+    }
+
     /// `tensors`: a layer's expert tensors (two or three), which `name` turns into the names in the file; `layers`: the layers
     /// to read from the file; `n_used`, `n_expert`: experts per token and the most of any layer.
     /// When `split` is `Some`, reads experts exclusively from the verified companion `.ocak-exp` sidecar (activating
@@ -262,20 +295,20 @@ impl DiskIo {
             .collect()
     }
 
-    /// Copies all experts of layer `li` to `dst`, reading the layers after it and before `last` meanwhile. False when there is no memory to
+    /// Copies all experts of layer `li` to `dst`, reading the layers of `next` meanwhile. False when there is no memory to
     /// read ahead into. Everything recorded before must have run.
     fn load_layer(
         &mut self,
         ctx: &Arc<VkContext>,
         rec: &mut Recorder<'_>,
         li: usize,
-        last: usize,
+        next: &mut dyn Iterator<Item = usize>,
         rows: &[u32],
         dst: &[&Buffer],
     ) -> Result<bool, EngineError> {
         if self.ahead.is_none() || self.due.front() != Some(&li) {
             self.ahead = None;
-            self.due = self.layers.iter().copied().filter(|&i| i >= li && (i < last || i == li)).collect();
+            self.due = std::iter::once(li).chain(next).filter(|i| self.layers.contains(i)).collect();
             self.ahead = self.store.start_prefill_prefetch(ctx, self.due.iter().copied().collect());
         }
         let Some(ahead) = &mut self.ahead else { return Ok(false) };
@@ -303,8 +336,7 @@ impl DiskIo {
     }
 
     /// Fills the VRAM cache of layer `li` after its lookup of `count` ids has been recorded (`misses`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fill(
+    fn fill(
         &mut self,
         rec: &mut Recorder<'_>,
         li: usize,
@@ -329,14 +361,35 @@ impl DiskIo {
         r
     }
 
+    /// Looks up the `count` routed ids from `ids[id_off..]` on in the cache of layer `li` and reads the missing experts. Their
+    /// slots go to the same places of `slot_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup(
+        &mut self,
+        rec: &mut Recorder<'_>,
+        li: usize,
+        cache: &ExpertCache,
+        (ids, id_off, count): (&Buffer, u32, u32),
+        slot_ids: &Buffer,
+        misses: &Buffer,
+        n_expert: u32,
+        slices: &[u64],
+    ) -> Result<(), EngineError> {
+        rec.moe_cache_resolve_at(ids, id_off, &cache.state, slot_ids, misses, count, n_expert, cache.slots);
+        rec.barrier();
+        self.fill(rec, li, cache, misses, count, slices)
+    }
+
     /// Puts the experts of layer `li` that a prompt batch of `batch` rows uses into the staging buffers `dst`, each at its own
-    /// place. `list`: what `moe_group` wrote for the layer's `n_expert` experts. Layers from `last` on are not read ahead.
+    /// place. `list`: what `moe_group` wrote for the layer's `n_expert` experts. `next`: the layers that run after it for these
+    /// rows, in order, to read ahead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage(
         &mut self,
         ctx: &Arc<VkContext>,
         rec: &mut Recorder<'_>,
-        (li, last): (usize, usize),
+        li: usize,
+        next: &mut dyn Iterator<Item = usize>,
         batch: u32,
         (list, n_expert): (&Buffer, usize),
         dst: &[&Buffer],
@@ -345,7 +398,7 @@ impl DiskIo {
         rec.copy_to_host(list, 0, &self.back, 0, n_expert as u64 * 4);
         rec.flush().map_err(be)?;
         let rows = self.words(n_expert);
-        if batch >= WHOLE_LAYER_ROWS && self.load_layer(ctx, rec, li, last, &rows, dst)? {
+        if batch >= WHOLE_LAYER_ROWS && self.load_layer(ctx, rec, li, next, &rows, dst)? {
             return Ok(());
         }
         // The answer goes on with the experts that the prompt used most: those come first and stay in RAM.

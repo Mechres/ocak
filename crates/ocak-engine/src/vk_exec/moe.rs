@@ -448,7 +448,16 @@ impl VkExec {
         let io = io.as_mut().expect("disk layer without its store");
         // The model's last layer is mostly run for one row alone.
         let last = self.cfg.n_layer - 1;
-        io.stage(&self.ctx, rec, (li, last), batch, (&self.moe_list, n_expert), dst, slices)
+        io.stage(
+            &self.ctx,
+            rec,
+            li,
+            &mut (li + 1..last),
+            batch,
+            (&self.moe_list, n_expert),
+            dst,
+            slices,
+        )
     }
 
     /// The lookup of `count` routed ids from `id_off` on in a layer's cache, and the copies of the missing experts from host
@@ -468,11 +477,9 @@ impl VkExec {
         let n_exp = self.cfg.moe.as_ref().map_or(0, |m| m.n_expert as u32);
         let (ids, slots, misses) = (&self.top_ids, &self.cache_slot_ids, &self.cache_misses);
         if moe.on_disk {
-            rec.moe_cache_resolve_at(ids, id_off, &cache.state, slots, misses, count, n_exp, cache.slots);
-            rec.barrier();
             let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
             let io = io.as_mut().expect("disk layer without its store");
-            return io.fill(rec, li, cache, misses, count, slices);
+            return io.lookup(rec, li, cache, (ids, id_off, count), slots, misses, n_exp, slices);
         }
         if id_off == 0 {
             cache.record(rec, ids, slots, misses, count, n_exp, srcs, slices);
