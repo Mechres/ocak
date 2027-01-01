@@ -1630,7 +1630,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
                 can_skip_think: false,
                 empty_think_block: true,
                 tool_dialect: None,
-                call_tokens: None,
+                call_tokens: Vec::new(),
                 max_ctx: 4096,
             },
         );
@@ -1642,7 +1642,7 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
                 can_skip_think: true,
                 empty_think_block: true,
                 tool_dialect: None,
-                call_tokens: None,
+                call_tokens: Vec::new(),
                 max_ctx: 131072,
             },
         );

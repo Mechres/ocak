@@ -1,6 +1,7 @@
 //! Tells the calls of a model from examples of calls that it quotes (issue #177). Where a model's vocabulary has the tags
 //! around a call as one token each, a real call stands between these tokens and the engine puts `CALL_MARK` before them; a
-//! quoted example is spelled in ordinary tokens. The guard breaks the tags of such examples with an invisible character, in
+//! quoted example is spelled in ordinary tokens. On Gemma 4 and Qwen4 every spelled call is an example; with the other dialects
+//! only one in a code fence or in backticks is, as a fine-tuned model may spell its real calls. The guard breaks the tags of such examples with an invisible character, in
 //! the text and in the arguments of a call, so that the gate of the stream and the parser see text there. `plain` takes the
 //! character out again.
 
@@ -112,9 +113,66 @@ fn break_gemma_values(body: &str, tools: &[ToolDef]) -> Option<String> {
     }
 }
 
+/// Where a value ends that stands before `close`: at the first `close` after which the call goes on as the tool allows.
+/// `next` reads the key that follows, if one does; `None` from it means the call ends there.
+fn value_end(value: &str, close: &str, free: &dyn Fn(&str) -> bool, next: &dyn Fn(&str) -> Option<String>) -> Option<usize> {
+    value.match_indices(close).map(|(i, _)| i).find(|i| {
+        let after = value[i + close.len()..].trim();
+        after.is_empty() || next(after).is_some_and(|k| free(k.trim()))
+    })
+}
+
+/// `break_values` for calls that list their arguments as `{open}KEY{mid}{start}VALUE{close}` after a head with the name of the
+/// tool, which `name` reads.
+fn break_listed(
+    body: &str,
+    tools: &[ToolDef],
+    [open, mid, start, close]: [&str; 4],
+    name: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let (head, mut rest) = body.split_at(body.find(open)?);
+    let name = name(head)?;
+    let tool = tools.iter().find(|t| t.name == name)?;
+    let keys = tool.parameters.get("properties")?.as_object()?;
+    // The key at the start of `t`, and where its value begins.
+    let field = |t: &str| -> Option<(String, usize)> {
+        let t2 = t.strip_prefix(open)?;
+        let at = t2.find(mid)?;
+        let value = t2[at + mid.len()..].trim_start_matches(|c: char| !start.is_empty() && c.is_whitespace());
+        let value = value.strip_prefix(start)?;
+        Some((t2[..at].to_string(), t.len() - value.len()))
+    };
+    let mut out = head.to_string();
+    let mut seen: Vec<String> = Vec::new();
+    while !rest.trim().is_empty() {
+        rest = rest.trim_start();
+        let (key, at) = field(rest)?;
+        seen.push(key.trim().to_string());
+        let value = &rest[at..];
+        let free = |k: &str| keys.contains_key(k) && !seen.iter().any(|s| s == k);
+        let end = value_end(value, close, &free, &|t| field(t).map(|(k, _)| k))?;
+        out.push_str(&rest[..at]);
+        // MiniCPM5 puts text in `<![CDATA[..]]>`, which the parser takes off.
+        let text = &value[..end];
+        let wrapper = text.trim_start().strip_prefix("<![CDATA[").map_or(0, |t| text.len() - t.len());
+        out.push_str(&text[..wrapper]);
+        out.push_str(&broken(&text[wrapper..]));
+        out.push_str(close);
+        rest = &value[end + close.len()..];
+    }
+    Some(out)
+}
+
 pub struct CallGuard {
     on: bool,
     dialect: ToolDialect,
+    /// The tags around a call.
+    open: &'static str,
+    close: &'static str,
+    /// Every call in ordinary tokens is an example.
+    strict: bool,
+    /// A call in ordinary tokens that is no example passes as it is, until this tag.
+    spelled: Option<(&'static str, String)>,
     tools: Vec<ToolDef>,
     /// The call being written, held back until its closing token.
     call: Option<String>,
@@ -134,9 +192,15 @@ pub struct CallGuard {
 impl CallGuard {
     /// `marked`: the request asked the engine for marks.
     pub fn new(marked: bool, dialect: ToolDialect) -> Self {
+        let tags = dialect.call_tags();
+        let (open, close) = tags.unwrap_or_default();
         Self {
-            on: marked,
+            on: marked && tags.is_some(),
             dialect,
+            open,
+            close,
+            strict: matches!(dialect, ToolDialect::Gemma4 | ToolDialect::Qwen4),
+            spelled: None,
             tools: Vec::new(),
             call: None,
             bare_call: None,
@@ -170,8 +234,7 @@ impl CallGuard {
         let mut out = String::new();
         // A call without its closing token ends at the first closing tag, if there is one.
         while let Some(text) = self.call.take() {
-            let close = self.dialect.close_tag();
-            match text.split_once(close) {
+            match text.split_once(self.close) {
                 Some((body, rest)) => {
                     self.end_call(body, true, &mut out);
                     rest.chars().for_each(|c| self.step(c, &mut out));
@@ -186,12 +249,28 @@ impl CallGuard {
     /// Writes a call from its opening tag up to its closing tag, which was there if `closed`.
     fn end_call(&mut self, text: &str, closed: bool, out: &mut String) {
         let text = text.replace(CALL_MARK, "");
-        let (open, close) = (self.dialect.open_tag(), self.dialect.close_tag());
+        let (open, close) = (self.open, self.close);
         let body = text.strip_prefix(open).unwrap_or(&text);
+        let closing_tags = || body.replace(close, &broken(close));
         let values = match self.dialect {
-            ToolDialect::Gemma4 if parse_gemma_call(body, "").is_some() => Some(body.replace(close, &broken(close))),
-            ToolDialect::Gemma4 => break_gemma_values(body, &self.tools).or_else(|| Some(body.replace(close, &broken(close)))),
-            _ => break_values(body, &self.tools).map(|b| format!("\n{b}")),
+            ToolDialect::Gemma4 if parse_gemma_call(body, "").is_some() => Some(closing_tags()),
+            ToolDialect::Gemma4 => break_gemma_values(body, &self.tools).or_else(|| Some(closing_tags())),
+            // A call in JSON: each `<` is in a string.
+            ToolDialect::QwenXml if body.trim_start().starts_with('{') => Some(broken(body)),
+            ToolDialect::QwenXml | ToolDialect::Qwen4 => break_values(body, &self.tools).map(|b| format!("\n{b}")),
+            ToolDialect::Xing | ToolDialect::ArgKey if !body.trim_start().starts_with('{') => {
+                let tags = match self.dialect {
+                    ToolDialect::Xing => ["<param_key>", "</param_key>", "<param_value>", "</param_value>"],
+                    _ => ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
+                };
+                let name = |head: &str| Some(head.trim().trim_end_matches("<tool_sep>").trim_end().to_string());
+                break_listed(body, &self.tools, tags, &name).or_else(|| Some(closing_tags()))
+            }
+            ToolDialect::MiniCpm5 => {
+                let name = |head: &str| Some(head.split(['"', '\'']).nth(1)?.trim().to_string());
+                break_listed(body, &self.tools, ["<param name=\"", "\">", "", "</param>"], &name)
+            }
+            _ => Some(closing_tags()),
         };
         out.push_str(open);
         out.push_str(values.as_deref().unwrap_or(body));
@@ -213,7 +292,16 @@ impl CallGuard {
     fn step(&mut self, c: char, out: &mut String) {
         if let Some(text) = &mut self.call {
             text.push(c);
-            let Some(t) = text.strip_suffix(self.dialect.close_tag()) else {
+            let Some(t) = text.strip_suffix(self.close) else {
+                // The next call begins: this one had its closing tag in ordinary tokens.
+                let next = text.strip_suffix(self.open).and_then(|t| t.strip_suffix(CALL_MARK));
+                if let Some((body, rest)) = next.and_then(|t| t.split_once(self.close)) {
+                    let (body, rest) = (body.to_string(), rest.to_string());
+                    self.call = None;
+                    self.end_call(&body, true, out);
+                    rest.chars().for_each(|c| self.step(c, out));
+                    self.call = Some(self.open.to_string());
+                }
                 return;
             };
             if t.is_empty() {
@@ -222,6 +310,16 @@ impl CallGuard {
             } else if let Some(body) = t.strip_suffix(CALL_MARK).map(str::to_string) {
                 self.call = None;
                 self.end_call(&body, true, out);
+            }
+            return;
+        }
+        if let Some((end, text)) = &mut self.spelled {
+            if c != CALL_MARK {
+                out.push(c);
+                text.push(c);
+                if text.ends_with(*end) {
+                    self.spelled = None;
+                }
             }
             return;
         }
@@ -254,6 +352,21 @@ impl CallGuard {
             }
             self.held.pop();
             self.release(out);
+        }
+        if !self.strict && c != '\n' {
+            out.push(c);
+            self.line.push(c);
+            let quoted = self.in_fence || self.line.matches('`').count() % 2 == 1;
+            if quoted {
+                if c == '<' {
+                    out.push(BREAK);
+                }
+            } else if self.line.ends_with(self.open) {
+                self.spelled = Some((self.close, String::new()));
+            } else if self.dialect == ToolDialect::QwenXml && self.line.ends_with(FUNCTION) {
+                self.spelled = Some((FUNCTION_END, String::new()));
+            }
+            return;
         }
         if c == '<' {
             // The model may forget the opening tag: `<function=` at the start of a line is a call too, outside a code fence.
@@ -390,6 +503,90 @@ mod tests {
                 let reply = format!("Sure.\n^<|tool_call>call:write{{{all}}}^<tool_call|>");
                 let want = ("Sure.".to_string(), vec![args.clone()]);
                 assert_eq!(written(&reply, ToolDialect::Gemma4), want);
+            }
+        }
+    }
+
+    /// The dialects where a spelled call may be real, each with a call of `write` that holds `path` and `text`.
+    fn calls(path: &str, text: &str) -> Vec<(ToolDialect, String)> {
+        let j = |s: &str| serde_json::to_string(s).unwrap();
+        let hermes = format!(
+            "<tool_call>\n{{\"name\": \"write\", \"arguments\": {{\"path\": {}, \"text\": {}}}}}\n</tool_call>",
+            j(path),
+            j(text)
+        );
+        let xml = format!("<tool_call>\n<function=write>\n<parameter=path>\n{path}\n</parameter>\n<parameter=text>\n{text}\n</parameter>\n</function>\n</tool_call>");
+        let keyed = |t: &str| {
+            format!("<tool_call>write\n<{t}_key>path</{t}_key>\n<{t}_value>{path}</{t}_value>\n<{t}_key>text</{t}_key>\n<{t}_value>{text}</{t}_value>\n</tool_call>")
+        };
+        let lfm = format!("<|tool_call_start|>[write(path={}, text={})]<|tool_call_end|>", j(path), j(text));
+        let cpm = format!("<function name=\"write\"><param name=\"path\">{path}</param><param name=\"text\">{text}</param></function>");
+        vec![
+            (ToolDialect::Hermes, hermes.clone()),
+            (ToolDialect::Granite, hermes.clone()),
+            (ToolDialect::QwenXml, xml),
+            (ToolDialect::QwenXml, hermes),
+            (ToolDialect::Xing, keyed("param")),
+            (ToolDialect::ArgKey, keyed("arg")),
+            (ToolDialect::Lfm, lfm),
+            (ToolDialect::MiniCpm5, cpm.replace(text, &format!("<![CDATA[{text}]]>"))),
+            (ToolDialect::MiniCpm5, cpm),
+        ]
+    }
+
+    /// `call` as the engine writes it when the tags are tokens.
+    fn real(call: &str, dialect: ToolDialect) -> String {
+        let (open, close) = dialect.call_tags().unwrap();
+        let body = call.strip_prefix(open).unwrap().strip_suffix(close).unwrap();
+        format!("^{open}{body}^{close}")
+    }
+
+    #[test]
+    fn other_dialects_keep_quotes_and_spelled_calls() {
+        for (dialect, call) in calls("a.md", "x < y") {
+            let args = json!({"path": "a.md", "text": "x < y"});
+            let real = real(&call, dialect);
+            for quoted in [
+                format!("`{}`", call.replace('\n', "")),
+                format!("```\n{call}\n```"),
+                format!("Like `this` one:\n\n```xml\n{call}\n```\n\nIt needs a < b."),
+            ] {
+                assert_eq!(read(&quoted, dialect), (quoted.clone(), vec![]));
+                let both = format!("{quoted}\n\n{real}");
+                assert_eq!(read(&both, dialect), (quoted.clone(), vec!["write".to_string()]), "{dialect:?}");
+                assert_eq!(written(&both, dialect), (quoted.clone(), vec![args.clone()]));
+            }
+            // A model may spell its call, or only one of its tags.
+            let (open, close) = dialect.call_tags().unwrap();
+            let half1 = format!("^{call}");
+            let half2 = format!("{}^{close}", call.strip_suffix(close).unwrap());
+            let unclosed = format!("^{}", call.strip_suffix(close).unwrap());
+            for reply in [&call, &real, &half1, &half2, &unclosed] {
+                let got = written(&format!("Sure, `a`.\n{reply}"), dialect);
+                assert_eq!(got, ("Sure, `a`.".to_string(), vec![args.clone()]), "{dialect:?} {reply}");
+            }
+            for (a, b) in [
+                (&real, &real),
+                (&call, &call),
+                (&half1, &real),
+                (&half1, &half1),
+                (&real, &call),
+                (&call, &real),
+            ] {
+                let got = written(&format!("{a}\n{b}"), dialect);
+                assert_eq!(got, (String::new(), vec![args.clone(); 2]), "{dialect:?} {open} {a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_dialects_write_examples_into_arguments() {
+        for (_, example) in calls("b.md", "1 < 2") {
+            let text = format!("# A < B\n\n```\n{example}\n```\n\nThe `end`.");
+            for (dialect, call) in calls("a.md", &text) {
+                let args = json!({"path": "a.md", "text": text});
+                let reply = format!("Sure.\n{}", real(&call, dialect));
+                assert_eq!(written(&reply, dialect), ("Sure.".to_string(), vec![args]), "{dialect:?} {example}");
             }
         }
     }

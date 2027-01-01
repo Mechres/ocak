@@ -144,21 +144,25 @@ impl ToolDialect {
         }
     }
 
-    /// The tokens of Gemma 4's or Qwen4's tags around a call, if the vocabulary has each as one.
-    pub(crate) fn call_tokens(tok: &ocak_tok::Tokenizer) -> Option<[u32; 2]> {
-        let id = |tag: &str| tok.token_id(tag).filter(|&id| tok.is_special(id));
-        [Self::Gemma4, Self::Qwen4]
-            .iter()
-            .find_map(|d| Some([id(d.open_tag())?, id(d.close_tag())?]))
+    /// The tags around one call, for the dialects whose models have each tag as one token (see `call_guard`).
+    pub(crate) fn call_tags(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Gemma4 => Some(("<|tool_call>", "<tool_call|>")),
+            Self::Hermes | Self::Granite | Self::QwenXml | Self::Qwen4 | Self::Xing | Self::ArgKey => Some(("<tool_call>", "</tool_call>")),
+            Self::Lfm => Some((LFM_CALL_OPEN, LFM_CALL_CLOSE)),
+            Self::MiniCpm5 => Some(("<function", "</function>")),
+            Self::Inkling | Self::Zyphra | Self::Atem | Self::Gcml | Self::Harmony => None,
+        }
     }
 
-    /// The end of a call of the dialects with `call_tokens`.
-    pub(crate) fn close_tag(self) -> &'static str {
-        if self == Self::Gemma4 {
-            "<tool_call|>"
-        } else {
-            "</tool_call>"
-        }
+    /// The opening tags of `call_tags` that the vocabulary has, with the tokens of the tag and of its closing tag.
+    pub(crate) fn call_tokens(tok: &ocak_tok::Tokenizer) -> Vec<(&'static str, [u32; 2])> {
+        let id = |tag: &str| tok.token_id(tag).filter(|&id| tok.is_special(id));
+        [Self::Gemma4, Self::Hermes, Self::Lfm, Self::MiniCpm5]
+            .iter()
+            .filter_map(|d| d.call_tags())
+            .filter_map(|(open, close)| Some((open, [id(open)?, id(close)?])))
+            .collect()
     }
 
     /// Dialects whose history is kept as structured messages for the model's own renderer.

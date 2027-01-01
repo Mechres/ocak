@@ -86,7 +86,7 @@ pub(crate) struct ModelTemplate {
     pub(crate) empty_think_block: bool,
     pub(crate) tool_dialect: Option<crate::tools::ToolDialect>,
     /// See `ToolDialect::call_tokens`.
-    pub(crate) call_tokens: Option<[u32; 2]>,
+    pub(crate) call_tokens: Vec<(&'static str, [u32; 2])>,
     /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
     pub(crate) max_ctx: usize,
 }
@@ -1208,11 +1208,12 @@ impl AppState {
             .unwrap_or_else(|| crate::tools::ToolDialect::for_model(fam, arch))
     }
 
-    /// The tokens around the tool calls of model `id`, when only they make a call (see `call_guard`).
+    /// The tokens around the tool calls of model `id`, if its vocabulary has them (see `call_guard`).
     pub(crate) fn call_tokens_for(&self, id: &str, dialect: crate::tools::ToolDialect) -> Option<[u32; 2]> {
-        use crate::tools::ToolDialect::{Gemma4, Qwen4};
-        let token = self.templates.read().unwrap().get(id).and_then(|t| t.call_tokens);
-        token.filter(|_| matches!(dialect, Gemma4 | Qwen4))
+        let (open, _) = dialect.call_tags()?;
+        let templates = self.templates.read().unwrap();
+        let found = templates.get(id)?.call_tokens.iter().find(|(tag, _)| *tag == open);
+        found.map(|&(_, tokens)| tokens)
     }
 
     /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which
