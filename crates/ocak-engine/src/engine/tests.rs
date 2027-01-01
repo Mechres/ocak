@@ -241,6 +241,86 @@ fn vulkan_kv_cap_keeps_buffers_under_4_gib() {
     );
 }
 
+/// A file of which `plan_memory` reads the tensor sizes only: `moe_layers` layers with 768 MiB of experts each.
+#[cfg(feature = "vulkan")]
+fn sized_model(path: &std::path::Path, moe_layers: usize) -> ocak_gguf::GgufFile {
+    const EXPERTS: [&str; 3] = ["gate", "up", "down"];
+    const TENSOR_BYTES: u64 = 256 << 20;
+    fn string(b: &mut Vec<u8>, s: &str) {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    }
+    let n = (moe_layers * EXPERTS.len()) as u64;
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(n.to_le_bytes());
+    b.extend(1u64.to_le_bytes());
+    string(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    string(&mut b, "qwen3moe");
+    for i in 0..n {
+        let (layer, kind) = (i as usize / EXPERTS.len(), EXPERTS[i as usize % EXPERTS.len()]);
+        string(&mut b, &format!("blk.{layer}.ffn_{kind}_exps.weight"));
+        b.extend(1u32.to_le_bytes());
+        b.extend((TENSOR_BYTES / 4).to_le_bytes());
+        b.extend(0u32.to_le_bytes()); // F32
+        b.extend((i * TENSOR_BYTES).to_le_bytes());
+    }
+    b.resize(b.len().next_multiple_of(32), 0);
+    std::fs::write(path, &b).unwrap();
+    // The data is a hole: it takes no room on the disk.
+    let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_len(b.len() as u64 + n * TENSOR_BYTES).unwrap();
+    ocak_gguf::GgufFile::open(path).unwrap()
+}
+
+/// The KV cache of Ministral 3B: 26 layers of 8 heads with 128 values.
+#[cfg(feature = "vulkan")]
+fn long_kv_config(dir: &std::path::Path) -> crate::ModelConfig {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("tiny.gguf"), tiny_model(&[])).unwrap();
+    let tiny = ocak_gguf::GgufFile::open(dir.join("tiny.gguf")).unwrap();
+    let mut cfg = crate::ModelConfig::from_gguf(&tiny).unwrap();
+    cfg.layer_kinds.clear();
+    (cfg.n_kv_layers, cfg.n_head_kv, cfg.head_dim, cfg.n_ctx_train) = (26, 8, 128, 262_144);
+    cfg
+}
+
+/// The plan for a discrete card with `vram_gib` free.
+#[cfg(feature = "vulkan")]
+fn vulkan_plan(g: &ocak_gguf::GgufFile, cfg: &crate::ModelConfig, ctx: usize, pages: usize, vram_gib: u64) -> super::MemPlan {
+    let vram = vram_gib << 30;
+    super::plan_memory(
+        g,
+        cfg,
+        super::BackendKind::Vulkan,
+        ctx,
+        pages,
+        Some(vram),
+        Some((vram, true)),
+        false,
+    )
+    .unwrap()
+}
+
+/// 15 GiB of experts on a card of 16: they move out for 4 GiB of KV, not for all the context that was asked.
+#[cfg(feature = "vulkan")]
+#[test]
+fn experts_make_room_for_4_gib_of_kv_at_most() {
+    use super::{PAGE_TOKENS, VK_MAX_KV_BYTES};
+    let dir = std::env::temp_dir().join(format!("ocak-kv-experts-{}", std::process::id()));
+    let mut cfg = long_kv_config(&dir);
+    cfg.arch = "qwen3moe".into();
+    let g = sized_model(&dir.join("moe.gguf"), 20);
+    let asked = vulkan_plan(&g, &cfg, cfg.n_ctx_train, 0, 16);
+    let at_limit = ((VK_MAX_KV_BYTES / asked.page_bytes) as usize - 16) * PAGE_TOKENS / 256 * 256;
+    let most = vulkan_plan(&g, &cfg, at_limit, 0, 16);
+    assert!(most.n_cpu_moe > 0);
+    assert_eq!(asked.n_cpu_moe, most.n_cpu_moe);
+    assert!(asked.max_ctx >= most.max_ctx, "{} {}", asked.max_ctx, most.max_ctx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn fit_prompt_keeps_head_and_tail() {
     let toks: Vec<u32> = (0..100).collect();

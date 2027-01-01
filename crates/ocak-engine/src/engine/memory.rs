@@ -81,7 +81,12 @@ pub(crate) fn plan_memory(
     let n0 = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
     let plan = |n: usize, log: bool| plan_memory_with(g, cfg, backend, req_ctx, kv_pages, free_vram, vram_info, n, log);
     let base = plan(n0, false)?;
-    let want = req_ctx.min(cfg.n_ctx_train.max(2048));
+    let mut want = req_ctx.min(cfg.n_ctx_train.max(2048));
+    if matches!(backend, BackendKind::Vulkan) && !cfg.spec().custom_exec {
+        // Experts make room for 4 GiB of KV at most. A longer context takes only the VRAM that is left: it is not worth
+        // slower replies.
+        want = cap_kv_pages_for_vulkan_fixed(0, want, base.page_bytes, base.fixed_kv_bytes).1;
+    }
     let pinned = std::env::var_os("OCAK_N_CPU_MOE").is_some();
     let most = moe_layer_count(g, &cfg.arch) * 3 / 4;
     let (mut best, mut ctx) = (n0, base.max_ctx);
