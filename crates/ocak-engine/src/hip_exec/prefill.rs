@@ -216,6 +216,15 @@ impl HipExec {
                         let (qh, qhd) = qk_norm_dims(&self.cfg, nh, hd);
                         self.ops.rms_norm_heads(s, &self.q, qn, qhd, qh * b, eps)?;
                     }
+                    if use_meta {
+                        if self.graph_query_scale != 1.0 {
+                            self.ops.scale(s, &self.q, self.graph_query_scale, nh * hd * b)?;
+                        }
+                    } else if self.slot_rows.is_empty() {
+                        self.grow_queries(s, nh * hd, (rpos0 as usize..).take(batch))?;
+                    } else {
+                        self.grow_queries(s, nh * hd, self.slot_rows.iter().map(|r| r.rope_pos as usize))?;
+                    }
                     if *writes_kv {
                         if let Some(kn) = k_norm {
                             let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);

@@ -292,6 +292,8 @@ pub struct HipExec {
     graph_logits: Option<HipGraphExec>,
     graph_embd: Option<HipGraphExec>,
     graph_verify_argmax: [Option<HipGraphExec>; 3],
+    /// What the captured passes above multiply the queries by (`ModelConfig::query_scale`).
+    graph_query_scale: f32,
     // Output buffers
     hidden_buf: HipBuffer,
     logits_buf: HipBuffer,
@@ -363,6 +365,25 @@ impl HipExec {
             self.pt_last.extend_from_slice(page_table);
         }
         Ok(())
+    }
+
+    /// Gets the captured passes ready for `n` tokens from `pos` on, whose queries may need another scale than before (once in
+    /// thousands of tokens). False when the tokens need different scales.
+    fn sync_graph_scale(&mut self, pos: usize, n: usize) -> bool {
+        if self.cfg.attn_temp.is_none() {
+            return true;
+        }
+        let at = |i: usize| self.cfg.query_scale((pos as i64 + self.rope_delta as i64) as usize + i);
+        let scale = at(0);
+        if (1..n).any(|i| at(i) != scale) {
+            return false;
+        }
+        if scale != self.graph_query_scale {
+            self.graph_query_scale = scale;
+            (self.graph_argmax, self.graph_logits, self.graph_embd) = (None, None, None);
+            self.graph_verify_argmax = [None, None, None];
+        }
+        true
     }
 
     fn ensure_rec_snaps(&mut self, min_slots: usize) -> Result<(), EngineError> {
@@ -483,6 +504,7 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
+        self.sync_graph_scale(pos, 1);
         // The kernel profiler synchronizes after every launch, which cannot be captured into a graph.
         if std::env::var_os("OCAK_HIP_TRACE_LAYERS").is_some() || std::env::var_os("OCAK_HIP_PROFILE").is_some() {
             self.record_decode_step(&self.stream, false).map_err(map_e)?;
@@ -533,6 +555,7 @@ impl Executor for HipExec {
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let meta = [token, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
+        self.sync_graph_scale(pos, 1);
         if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
             self.record_decode_step(&self.stream, true).map_err(map_e)?;
         } else {
@@ -742,6 +765,9 @@ impl Executor for HipExec {
         }
         let n = tokens.len();
         if !(2..=MAX_VERIFY).contains(&n) {
+            return Ok(None);
+        }
+        if !self.sync_graph_scale(pos0, n) {
             return Ok(None);
         }
         self.ensure_rec_snaps(n - 1)?;
@@ -1087,6 +1113,7 @@ impl Executor for HipExec {
         self.x.upload_at(0, bytemuck::cast_slice(embd)).map_err(map_e)?;
         let meta = [0u32, pos as u32];
         self.set_step_meta(meta).map_err(map_e)?;
+        self.sync_graph_scale(pos, 1);
         // OCAK_HIP_PROFILE synchronizes after every launch, which a stream capture does not allow: run eagerly then.
         if std::env::var_os("OCAK_HIP_PROFILE").is_some() {
             self.record_decode_step_inner(&self.stream, false, false).map_err(map_e)?;
@@ -1520,6 +1547,8 @@ impl Executor for HipExec {
                     let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);
                     self.ops.rms_norm_heads(s, &self.k, kn, khd, b * kh, eps).map_err(map_e)?;
                 }
+                let rope_pos = slots.iter().map(|sl| (sl.pos as i64 + sl.rope_delta) as usize);
+                self.grow_queries(s, qd, rope_pos).map_err(map_e)?;
 
                 let kv_off = self.kv_layer_off[*kv_layer_idx];
                 if *use_rope_factors {
@@ -1565,6 +1594,19 @@ impl Executor for HipExec {
                             mode,
                             b,
                         )
+                        .map_err(map_e)?;
+                }
+                // The KV layouts with rotated keys / values (`OCAK_KV_QUANT=hk8v4` and the like).
+                let rot = Self::kv_hadamard_bs(hd);
+                let (rot_k, rot_v) = (rot.filter(|_| self.kv_hadamard_k), rot.filter(|_| self.kv_hadamard_v));
+                if let Some(bs) = rot_k {
+                    for (x, dim) in [(&self.q, qd), (&self.k, *n_head_kv * hd)] {
+                        self.ops.hadamard(s, x, None, x, dim, bs, b, false, None).map_err(map_e)?;
+                    }
+                }
+                if let Some(bs) = rot_v {
+                    self.ops
+                        .hadamard(s, &self.v, None, &self.v, *n_head_kv * hd, bs, b, false, None)
                         .map_err(map_e)?;
                 }
                 self.ops
@@ -1644,6 +1686,11 @@ impl Executor for HipExec {
                 }
 
                 self.ops.set_attn_sinks(None);
+                if let Some(bs) = rot_v {
+                    self.ops
+                        .hadamard(s, &self.attn, None, &self.attn, qd, bs, b, true, None)
+                        .map_err(map_e)?;
+                }
                 if *gated_q || attn_gate_w.is_some() {
                     self.hops.mul_sigmoid(s, &self.attn, &self.q_gate, b * qd).map_err(map_e)?;
                 }

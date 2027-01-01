@@ -911,10 +911,17 @@ impl HipExec {
 
         let has_iq = embd.ty.is_iq()
             || output.as_ref().is_some_and(|w| w.ty.is_iq())
+            || ple_proj.iter().any(|w| w.ty.is_iq())
             || layers.iter().any(|l| {
                 l.gate.ty.is_iq()
                     || l.up.ty.is_iq()
                     || l.down.ty.is_iq()
+                    || l.ple.as_ref().is_some_and(|p| p.inp_gate.ty.is_iq() || p.proj.ty.is_iq())
+                    || l.moe.as_ref().is_some_and(|m| {
+                        let small = [Some(&m.router), m.shexp_gate_inp.as_ref()];
+                        let mut all = small.into_iter().flatten().chain(m.shexp.iter().flatten());
+                        all.any(|w| w.ty.is_iq())
+                    })
                     || match &l.mixer {
                         HipMixer::FullAttn {
                             wq,
@@ -943,7 +950,7 @@ impl HipExec {
                         } => wqkv.ty.is_iq() || wgate.ty.is_iq() || walpha.ty.is_iq() || wbeta.ty.is_iq() || wout.ty.is_iq(),
                     }
             });
-        let (iq_kernels, iq_tbl) = if has_iq || cfg.moe.is_some() {
+        let (iq_kernels, iq_tbl) = if has_iq || cfg.moe.is_some() || ple_tok.as_ref().is_some_and(|w| w.ty.is_iq()) {
             let tbl_data = ocak_gguf::iq_tables::packed_gpu_table();
             let tbl = Arc::new(ctx.buffer_from_slice(&tbl_data).map_err(|e| EngineError::Backend(e.to_string()))?);
             let iqk = if has_iq {
@@ -1179,6 +1186,7 @@ impl HipExec {
             graph_logits: None,
             graph_embd: None,
             graph_verify_argmax: [None, None, None],
+            graph_query_scale: 1.0,
             hidden_buf: mk_f32(cfg.n_embd)?,
             logits_buf: mk_f32(cfg.n_vocab)?,
             multi_logits: None,

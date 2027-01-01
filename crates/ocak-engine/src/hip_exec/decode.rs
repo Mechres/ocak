@@ -92,6 +92,9 @@ impl HipExec {
                         let (qh, qhd) = qk_norm_dims(&self.cfg, nh, hd);
                         self.ops.rms_norm_heads(s, &self.q, qn, qhd, qh, eps)?;
                     }
+                    if self.graph_query_scale != 1.0 {
+                        self.ops.scale(s, &self.q, self.graph_query_scale, nh * hd)?;
+                    }
                     if let Some(kn) = k_norm {
                         let (kh, khd) = qk_norm_dims(&self.cfg, *n_head_kv, hd);
                         self.ops.rms_norm_heads(sb, &self.k, kn, khd, kh, eps)?;

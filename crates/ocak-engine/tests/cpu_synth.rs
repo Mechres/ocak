@@ -1635,6 +1635,7 @@ fn mask_drafting_mistral3_cpu_and_vk_match() {
             assert_logits_match("VK after drafting", &want, vk.logits());
         }
     }
+    verify_vk_and_hip("growing queries", &g, &cfg, &want, 0);
     let _ = std::fs::remove_file(&path);
 }
 

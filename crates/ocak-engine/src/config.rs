@@ -802,7 +802,7 @@ impl ModelConfig {
                 let base_swa = g.arch_f64("rope.freq_base_swa").unwrap_or(10000.0) as f32;
                 let n_shared = g.arch_u64("attention.shared_kv_layers").unwrap_or(0) as usize;
                 let kv_from_start = n_layer.saturating_sub(n_shared);
-                if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 {
+                if pat.len() < n_layer || swa_win == 0 || kv_from_start < 2 || head_dim == 0 || hd_swa == 0 {
                     return Err(EngineError::Unsupported(format!("{arch} attention layout")));
                 }
                 let mut kv_idx_of = vec![0usize; n_layer];

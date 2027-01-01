@@ -415,63 +415,40 @@ impl<'a> Compiler<'a> {
             }
             return self.any_object(ANY_DEPTH.saturating_sub(1), next);
         };
-        let required: Vec<&str> = schema
+        let required: std::collections::HashSet<&str> = schema
             .get("required")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
             .unwrap_or_default();
         let keys: Vec<(&String, &Value)> = props.iter().collect();
+        // Up to here, a property can be the first one in the object.
+        let last_first = keys.iter().position(|(k, _)| required.contains(k.as_str())).unwrap_or(keys.len());
         let close = self.nfa.lit(b"}", next)?;
-        let close_ws = self.nfa.ws(close)?;
-        // memo[(idx, first)] = start state for properties idx.. given whether a property was already emitted.
-        let mut memo: HashMap<(usize, bool), u32> = HashMap::new();
-        let start = self.props_from(0, true, &keys, &required, depth, close_ws, &mut memo)?;
-        let open_ws = self.nfa.ws(start)?;
+        // From the last property back (a schema can have more of them than the stack has room for): the states before the
+        // rest of the properties when nothing (`open`) or something (`rest`) was written already.
+        let mut rest = self.nfa.ws(close)?;
+        let mut open = rest;
+        for (idx, &(name, sub)) in keys.iter().enumerate().rev() {
+            let is_req = required.contains(name.as_str());
+            // [,] ws "name" ws : ws value ws  -> rest
+            let after_val = self.nfa.ws(rest)?;
+            let v = self.value(sub, depth + 1, after_val)?;
+            let colon_ws = self.nfa.ws(v)?;
+            let colon = self.nfa.lit(b":", colon_ws)?;
+            let after_key = self.nfa.ws(colon)?;
+            let key_json = serde_json::to_string(name).map_err(|e| e.to_string())?;
+            let key = self.nfa.lit(key_json.as_bytes(), after_key)?;
+            if idx <= last_first {
+                open = if is_req { key } else { self.nfa.alt(&[key, open])? };
+            }
+            if idx > 0 {
+                let w = self.nfa.ws(key)?;
+                let comma = self.nfa.lit(b",", w)?;
+                rest = if is_req { comma } else { self.nfa.alt(&[comma, rest])? };
+            }
+        }
+        let open_ws = self.nfa.ws(open)?;
         self.nfa.lit(b"{", open_ws)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn props_from(
-        &mut self,
-        idx: usize,
-        first: bool,
-        keys: &[(&String, &'a Value)],
-        required: &[&str],
-        depth: usize,
-        close_ws: u32,
-        memo: &mut HashMap<(usize, bool), u32>,
-    ) -> Res<u32> {
-        if idx == keys.len() {
-            return Ok(close_ws);
-        }
-        if let Some(&s) = memo.get(&(idx, first)) {
-            return Ok(s);
-        }
-        let (name, sub) = keys[idx];
-        let is_req = required.contains(&name.as_str());
-        let rest_after = self.props_from(idx + 1, false, keys, required, depth, close_ws, memo)?;
-        // [,] ws "name" ws : ws value ws  -> rest_after
-        let after_val = self.nfa.ws(rest_after)?;
-        let v = self.value(sub, depth + 1, after_val)?;
-        let colon_ws = self.nfa.ws(v)?;
-        let colon = self.nfa.lit(b":", colon_ws)?;
-        let after_key = self.nfa.ws(colon)?;
-        let key_json = serde_json::to_string(name).map_err(|e| e.to_string())?;
-        let key = self.nfa.lit(key_json.as_bytes(), after_key)?;
-        let with_comma = if first {
-            key
-        } else {
-            let w = self.nfa.ws(key)?;
-            self.nfa.lit(b",", w)?
-        };
-        let start = if is_req {
-            with_comma
-        } else {
-            let skip = self.props_from(idx + 1, first, keys, required, depth, close_ws, memo)?;
-            self.nfa.alt(&[with_comma, skip])?
-        };
-        memo.insert((idx, first), start);
-        Ok(start)
     }
 
     fn value(&mut self, schema: &'a Value, depth: usize, next: u32) -> Res<u32> {
@@ -839,6 +816,24 @@ mod tests {
     fn accepts(schema: serde_json::Value, doc: &str) -> bool {
         let mut g = SchemaGrammar::new(&schema).unwrap();
         doc.bytes().all(|b| g.feed_byte(b)) && g.is_complete()
+    }
+
+    #[test]
+    fn many_properties_do_not_overflow_the_stack() {
+        let schema = |n: usize| {
+            let props: serde_json::Map<_, _> = (0..n).map(|i| (format!("p{i}"), json!({ "type": "null" }))).collect();
+            json!({ "type": "object", "properties": props, "required": ["p3"] })
+        };
+        let small = std::thread::Builder::new().stack_size(256 << 10);
+        let run = small.spawn(move || {
+            assert!(SchemaGrammar::new(&schema(100_000)).is_err());
+            assert!(accepts(schema(2000), r#"{"p1": null, "p3": null, "p1999": null}"#));
+            assert!(accepts(schema(2000), r#"{"p3":null}"#));
+            assert!(!accepts(schema(2000), r#"{"p1": null, "p4": null}"#), "p3 is required");
+            assert!(!accepts(schema(2000), r#"{"p3": null "p4": null}"#), "no comma");
+            assert!(!accepts(schema(2000), r#"{, "p3": null}"#));
+        });
+        run.unwrap().join().unwrap();
     }
 
     #[test]

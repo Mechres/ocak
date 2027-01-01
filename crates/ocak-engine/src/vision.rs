@@ -189,7 +189,7 @@ impl Qwen3VlEncoder {
         let n_head = g.get_u64("clip.vision.attention.head_count").unwrap_or(16) as usize;
         let n_blk = g.get_u64("clip.vision.block_count").unwrap_or(24) as usize;
         let patch = g.get_u64("clip.vision.patch_size").unwrap_or(16) as usize;
-        if patch != 16 || !n_embd.is_multiple_of(n_head) || !(n_embd / n_head).is_multiple_of(4) {
+        if patch != 16 || n_embd == 0 || !n_embd.is_multiple_of(n_head) || !(n_embd / n_head).is_multiple_of(4) {
             return Err(EngineError::Unsupported(format!(
                 "qwen3vl vision: patch {patch}, width {n_embd}, heads {n_head}"
             )));

@@ -6,7 +6,7 @@ layout(set = 0, binding = 0) readonly buffer G { float gu[]; };
 layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
 layout(push_constant) uniform PC { uint rows; uint ff; } pc;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    uint i = gl_WorkGroupID.y * 65535u * 256u + gl_GlobalInvocationID.x;
     if (i >= pc.rows * pc.ff) return;
     uint r = i / pc.ff;
     uint c = i % pc.ff;

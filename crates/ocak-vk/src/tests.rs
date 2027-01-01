@@ -6016,3 +6016,53 @@ fn vk_deltanet_dblbuf_and_merged_ba_match_snap() {
         "replay state differs from snap[1]!"
     );
 }
+
+/// Calls with more values than one row of 65535 workgroups covers (long batches of models with wide feed-forward layers).
+#[test]
+fn vk_elementwise_past_the_workgroup_limit() {
+    let c = ctx();
+    let (ff, rows) = (4096usize, 4097usize);
+    let n = ff * rows;
+    assert!(n > 65535 * 256);
+    let f = |i: usize| ((i * 7919) % 1013) as f32 / 300.0 - 1.5;
+    let xs: Vec<f32> = (0..2 * n).map(f).collect();
+    let src = c.create_device_buffer_from_slice(bytemuck::cast_slice(&xs)).unwrap();
+    let out = c.create_device_buffer(n as u64 * 4).unwrap();
+    let silu = |v: f32| v / (1.0 + (-v).exp());
+    let gelu = |v: f32| 0.5 * v * (1.0 + (0.797_884_6 * (v + 0.044715 * v * v * v)).tanh());
+    let (gate, up) = (|i: usize| f(i), |i: usize| f(n + i));
+    let mut got = vec![0f32; n];
+    let mut check = |what: &str, run: &dyn Fn(&mut Recorder), want: &dyn Fn(usize) -> f32| {
+        let mut rec = c.begin();
+        run(&mut rec);
+        rec.finish_and_wait().unwrap();
+        c.download(&out, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
+        let bad = (0..n).find(|&i| (got[i] - want(i)).abs() > 1e-4);
+        assert!(bad.is_none(), "{what} at {bad:?} of {n}");
+    };
+    let (un, off) = (n as u32, n as u64);
+    check("copy", &|r| r.copy(&src, off, &out, 0, un), &up);
+    check("swiglu", &|r| r.swiglu(&src, 0, &src, off, &out, 0, un), &|i| silu(gate(i)) * up(i));
+    check("geglu", &|r| r.geglu(&src, 0, &src, off, &out, 0, un, false), &|i| {
+        gelu(gate(i)) * up(i)
+    });
+    check("swiglu_oai", &|r| r.swiglu_oai(&src, 0, &src, off, &out, 0, un, 1.0, 9.0), &|i| {
+        silu(gate(i)) * (up(i) + 1.0)
+    });
+    check("relu2_clamp", &|r| r.relu2_clamp(&src, 0, &out, 0, un, 0.0), &|i| {
+        gate(i).max(0.0).powi(2)
+    });
+    check("geglu_split", &|r| r.geglu_split(&src, &out, rows as u32, ff as u32), &|i| {
+        let g = (i / ff) * 2 * ff + i % ff;
+        gelu(f(g)) * f(g + ff)
+    });
+    let in_place = |r: &mut Recorder, op: &dyn Fn(&mut Recorder)| {
+        r.copy(&src, 0, &out, 0, un);
+        r.barrier();
+        op(r);
+    };
+    check("scale", &|r| in_place(r, &|r| r.scale(&out, 0, un, 3.0)), &|i| gate(i) * 3.0);
+    check("softcap", &|r| in_place(r, &|r| r.softcap(&out, 0, un, 2.0)), &|i| {
+        (gate(i) / 2.0).tanh() * 2.0
+    });
+}

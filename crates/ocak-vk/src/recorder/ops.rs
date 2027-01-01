@@ -14,6 +14,13 @@ pub(super) fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     }
 }
 
+/// `0..n` as `(start, length)` pieces that one row of 256-wide workgroups can cover each (65535 groups is what every device
+/// supports). One piece for nearly every call.
+fn pieces(n: u32) -> impl Iterator<Item = (u64, u32)> {
+    const MOST: u32 = 65535 * 256;
+    (0..n).step_by(MOST as usize).map(move |at| (at as u64, (n - at).min(MOST)))
+}
+
 /// Panics when `token` has no row in the embedding table (the engine refuses such prompts before this).
 fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
     let rows = table.size / ty.row_bytes(k).max(1) as u64;
@@ -577,27 +584,31 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn copy(&mut self, src: &Buffer, s_off: u64, dst: &Buffer, d_off: u64, n: u32) {
-        let pc = [off_u32(s_off), off_u32(d_off), n];
-        self.dispatch_raw(
-            &self.ctx.pipelines.copy,
-            &[src.buf, dst.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(s_off + at), off_u32(d_off + at), n];
+            self.dispatch_raw(
+                &self.ctx.pipelines.copy,
+                &[src.buf, dst.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
+        }
     }
 
     pub fn swiglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32) {
-        let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];
-        self.dispatch_raw(
-            &self.ctx.pipelines.swiglu,
-            &[gate.buf, up.buf, out.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(g_off + at), off_u32(u_off + at), off_u32(o_off + at), n];
+            self.dispatch_raw(
+                &self.ctx.pipelines.swiglu,
+                &[gate.buf, up.buf, out.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
+        }
     }
 
     /// Clamped SwiGLU (`gpt-oss`): `out = (x / (1 + exp(-alpha * x))) * (y + 1)` with `x = min(gate, limit)`, `y = clamp(up, -limit, limit)`.
@@ -614,15 +625,24 @@ impl<'a> Recorder<'a> {
         alpha: f32,
         limit: f32,
     ) {
-        let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n, alpha.to_bits(), limit.to_bits()];
-        self.dispatch_raw(
-            &self.ctx.pipelines.swiglu_oai,
-            &[gate.buf, up.buf, out.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        for (at, n) in pieces(n) {
+            let pc = [
+                off_u32(g_off + at),
+                off_u32(u_off + at),
+                off_u32(o_off + at),
+                n,
+                alpha.to_bits(),
+                limit.to_bits(),
+            ];
+            self.dispatch_raw(
+                &self.ctx.pipelines.swiglu_oai,
+                &[gate.buf, up.buf, out.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
+        }
     }
 
     /// Add per-expert bias: `y[y_off + s * m + col] += bias[ids[slot_base + s] * m + col]` for `s in 0..count`.
@@ -642,46 +662,44 @@ impl<'a> Recorder<'a> {
     /// Gated GELU: `out = gelu(gate) * up`, in the tanh form or (`erf`) the exact one.
     #[allow(clippy::too_many_arguments)]
     pub fn geglu(&mut self, gate: &Buffer, g_off: u64, up: &Buffer, u_off: u64, out: &Buffer, o_off: u64, n: u32, erf: bool) {
-        let pc = [off_u32(g_off), off_u32(u_off), off_u32(o_off), n];
-        self.dispatch_raw(
-            if erf {
-                &self.ctx.pipelines.geglu_erf
-            } else {
-                &self.ctx.pipelines.geglu
-            },
-            &[gate.buf, up.buf, out.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        let pipe = if erf {
+            &self.ctx.pipelines.geglu_erf
+        } else {
+            &self.ctx.pipelines.geglu
+        };
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(g_off + at), off_u32(u_off + at), off_u32(o_off + at), n];
+            self.dispatch_raw(pipe, &[gate.buf, up.buf, out.buf], bytemuck::cast_slice(&pc), n.div_ceil(256), 1, 1);
+        }
     }
 
     /// Gated GELU over a fused gate|up projection (`rows` rows of `2 * ff` values): `out = gelu(gate) * up`.
     pub fn geglu_split(&mut self, gu: &Buffer, out: &Buffer, rows: u32, ff: u32) {
         let pc = [rows, ff];
-        let n = rows * ff;
+        let (gx, gy) = groups_1d(rows * ff, 256);
         self.dispatch_raw(
             &self.ctx.pipelines.geglu_split,
             &[gu.buf, out.buf],
             bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
+            gx,
+            gy,
             1,
         );
     }
 
     /// In-place logit soft-capping `x = tanh(x / cap) * cap` over `x[off..off + n]`.
     pub fn softcap(&mut self, x: &Buffer, off: u64, n: u32, cap: f32) {
-        let pc = [off_u32(off), n, cap.to_bits()];
-        self.dispatch_raw(
-            &self.ctx.pipelines.softcap,
-            &[x.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(off + at), n, cap.to_bits()];
+            self.dispatch_raw(
+                &self.ctx.pipelines.softcap,
+                &[x.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
+        }
     }
 
     /// Gemma 4 per-layer inputs, see `ple_combine.comp`: `proj` / `out` are `[layer][tok_stride][d]`, `raw` is
@@ -721,15 +739,17 @@ impl<'a> Recorder<'a> {
 
     /// In-place `x[off..off + n] *= s`.
     pub fn scale(&mut self, x: &Buffer, off: u64, n: u32, s: f32) {
-        let pc = [off_u32(off), n, s.to_bits()];
-        self.dispatch_raw(
-            &self.ctx.pipelines.scale,
-            &[x.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(off + at), n, s.to_bits()];
+            self.dispatch_raw(
+                &self.ctx.pipelines.scale,
+                &[x.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
+        }
     }
 
     pub fn situ(&mut self, gu: &Buffer, gu_off: u64, out: &Buffer, o_off: u64, n_ff: u32, scale: f32, beta: f32, lin_beta: f32) {
@@ -2694,18 +2714,17 @@ impl<'a> Recorder<'a> {
 
     /// Soft-capped squared ReLU (NemoChonk): `y = max(0, limit * tanh(x / limit))^2`.
     pub fn relu2_clamp(&mut self, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, n: u32, limit: f32) {
-        if n == 0 {
-            return;
+        for (at, n) in pieces(n) {
+            let pc = [off_u32(x_off + at), off_u32(y_off + at), n, limit.to_bits()];
+            self.dispatch_raw(
+                &self.ctx.pipelines.relu2_clamp,
+                &[x.buf, y.buf],
+                bytemuck::cast_slice(&pc),
+                n.div_ceil(256),
+                1,
+                1,
+            );
         }
-        let pc = [off_u32(x_off), off_u32(y_off), n, limit.to_bits()];
-        self.dispatch_raw(
-            &self.ctx.pipelines.relu2_clamp,
-            &[x.buf, y.buf],
-            bytemuck::cast_slice(&pc),
-            n.div_ceil(256),
-            1,
-            1,
-        );
     }
 
     /// Static 3-stream hyper-connection read (NemoChonk): `out[t] = sum_s w[s] * streams[t, s]`.

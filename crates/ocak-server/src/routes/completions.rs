@@ -119,9 +119,14 @@ fn tokens_text(tok: &ocak_tok::Tokenizer, mut ids: &[u32]) -> Result<String, Str
     }
     let mut out = String::new();
     for run in ids.chunk_by(|&a, &b| tok.is_special(a) == tok.is_special(b)) {
+        // `encode` puts a space in front of text at the very start only.
+        let text = match out.is_empty() {
+            true => tok.decode(run),
+            false => String::from_utf8_lossy(&tok.decode_raw(run)).into_owned(),
+        };
         match tok.is_special(run[0]) {
             true => out.extend(run.iter().filter_map(|&t| tok.token_text(t))),
-            false => out.push_str(&ocak_tok::template::literal(&tok.decode(run))),
+            false => out.push_str(&ocak_tok::template::literal(&text)),
         }
     }
     Ok(out)
@@ -456,6 +461,14 @@ async fn tokenizer_of(st: &AppState, model: Option<&String>) -> Result<Arc<ocak_
     tok.ok_or_else(|| oai_error(StatusCode::BAD_REQUEST, "this model has no tokenizer that Ocak can read"))
 }
 
+/// What a token stands for, special tokens by name.
+fn piece(tok: &ocak_tok::Tokenizer, id: u32) -> Vec<u8> {
+    match tok.is_special(id) {
+        true => tok.token_text(id).unwrap_or_default().as_bytes().to_vec(),
+        false => tok.token_bytes(id),
+    }
+}
+
 /// llama.cpp's `/tokenize`.
 pub(crate) async fn tokenize(State(st): State<Arc<AppState>>, Body(req): Body<TokenizeReq>) -> Response {
     let tok = match tokenizer_of(&st, req.model.as_ref()).await {
@@ -468,12 +481,8 @@ pub(crate) async fn tokenize(State(st): State<Arc<AppState>>, Body(req): Body<To
             return json!({ "tokens": ids });
         }
         let piece = |&id: &u32| {
-            // Special tokens by name; a part of a character as its bytes.
-            let bytes = match tok.is_special(id) {
-                true => tok.token_text(id).unwrap_or_default().as_bytes().to_vec(),
-                false => tok.token_bytes(id),
-            };
-            let piece = String::from_utf8(bytes).map_or_else(|e| json!(e.into_bytes()), |s| json!(s));
+            // A part of a character as its bytes.
+            let piece = String::from_utf8(piece(&tok, id)).map_or_else(|e| json!(e.into_bytes()), |s| json!(s));
             json!({ "id": id, "piece": piece })
         };
         json!({ "tokens": ids.iter().map(piece).collect::<Vec<_>>() })
@@ -490,10 +499,14 @@ pub(crate) async fn detokenize(State(st): State<Arc<AppState>>, Body(req): Body<
         Ok(t) => t,
         Err(r) => return r,
     };
-    match tokens_text(&tok, &req.tokens) {
-        Ok(text) => Json(json!({ "content": plain(&text) })).into_response(),
-        Err(e) => oai_error(StatusCode::BAD_REQUEST, e.replace("prompt has", "there is")),
+    if let Some(t) = req.tokens.iter().find(|&&t| t as usize >= tok.n_vocab()) {
+        return oai_error(
+            StatusCode::BAD_REQUEST,
+            format!("there is token {t}, which the model does not know"),
+        );
     }
+    let bytes: Vec<u8> = req.tokens.iter().flat_map(|&t| piece(&tok, t)).collect();
+    Json(json!({ "content": String::from_utf8_lossy(&bytes) })).into_response()
 }
 
 #[derive(Debug, Deserialize)]

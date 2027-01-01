@@ -1132,6 +1132,11 @@ impl Tokenizer {
         }
     }
 
+    /// The bytes of these tokens as they stand, with the space that starts the first word.
+    pub fn decode_raw(&self, ids: &[u32]) -> Vec<u8> {
+        ids.iter().flat_map(|&id| self.token_bytes_ref(id)).copied().collect()
+    }
+
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut raw = Vec::with_capacity(ids.len() * 4);
         for (i, &id) in ids.iter().enumerate() {

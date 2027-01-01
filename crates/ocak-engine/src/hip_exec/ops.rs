@@ -3,6 +3,23 @@
 use super::*;
 
 impl HipExec {
+    /// Applies `ModelConfig::query_scale` to the queries, one row of `qd` values per position.
+    pub(super) fn grow_queries(&self, s: &HipStream, qd: u32, pos: impl Iterator<Item = usize>) -> Result<(), ocak_hip::HipError> {
+        if self.cfg.attn_temp.is_none() {
+            return Ok(());
+        }
+        let scales: Vec<f32> = pos.map(|p| self.cfg.query_scale(p)).collect();
+        let (mut row, row_bytes) = (0, qd as usize * 4);
+        for same in scales.chunk_by(|a, b| a == b) {
+            if same[0] != 1.0 {
+                let q = self.q.sub_buffer(row * row_bytes, same.len() * row_bytes)?;
+                self.ops.scale(s, &q, same[0], same.len() as u32 * qd)?;
+            }
+            row += same.len();
+        }
+        Ok(())
+    }
+
     pub(super) fn qmv(&self, w: &HipWeight, s: &HipStream, x_f32: &HipBuffer, y: &HipBuffer) -> Result<(), ocak_hip::HipError> {
         if w.ty.is_iq() {
             self.iq_kernels
