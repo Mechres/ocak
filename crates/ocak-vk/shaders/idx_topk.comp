@@ -41,10 +41,11 @@ layout(push_constant) uniform PC {
     uint tok_off;    // first token of this slice within the chunk (score buffer is slice-local)
 } pc;
 shared uint hist[256];
+shared uint hist16[16];     // sums of 16 buckets each
 shared uint scan_gt[256];
 shared uint scan_eq[256];
-shared uint s_key;
-shared uint s_ngt;
+shared uint scan16_gt[16];  // sums of 16 threads each
+shared uint scan16_eq[16];
 shared uint s_prefix;
 shared uint s_need;
 shared float sq[1024];   // this token's q (n_heads * dim <= 1024, checked on the host)
@@ -121,6 +122,8 @@ void main() {
 #endif
 }
 #else
+// Scores a thread reads before it uses any of them: one wait for memory per LOADS scores instead of one per score.
+#define LOADS 8u
 void main() {
     uint t = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
@@ -133,21 +136,38 @@ void main() {
     }
     // The `top`-th largest score (bits; scores are >= 0 so the order matches the float order) by an 8-bit radix select:
     // the same value a search for the largest K with >= top blocks at or above gives.
+    uint row = t * pc.stride;
+    uint kb[LOADS];
     uint need = pc.top;
     uint prefix = 0u;
     for (uint pass = 0u; pass < 4u; pass++) {
         uint shift = 24u - 8u * pass;
         hist[tid] = 0u;
         barrier();
-        for (uint b = tid; b < nv; b += 256u) {
-            uint kb = SCORE_BITS(t * pc.stride + b);
-            if (pass == 0u || (kb >> (shift + 8u)) == prefix) atomicAdd(hist[(kb >> shift) & 255u], 1u);
+        for (uint b = tid; b < nv; b += 256u * LOADS) {
+            for (uint j = 0u; j < LOADS; j++) kb[j] = SCORE_BITS(row + min(b + 256u * j, nv - 1u));
+            for (uint j = 0u; j < LOADS; j++)
+                if (b + 256u * j < nv && (pass == 0u || (kb[j] >> (shift + 8u)) == prefix))
+                    atomicAdd(hist[(kb[j] >> shift) & 255u], 1u);
+        }
+        barrier();
+        // The highest digit that, with the digits above it, counts at least `need` keys: first its group of 16 buckets,
+        // then the bucket. One thread walking the 256 buckets waits for shared memory at every step.
+        if (tid < 16u) {
+            uint sum = 0u;
+            for (uint j = 0u; j < 16u; j++) sum += hist[tid * 16u + j];
+            hist16[tid] = sum;
         }
         barrier();
         if (tid == 0u) {
             uint cum = 0u;
-            uint d = 255u;
-            while (d > 0u && cum + hist[d] < need) {
+            uint g = 15u;
+            while (g > 0u && cum + hist16[g] < need) {
+                cum += hist16[g];
+                g--;
+            }
+            uint d = g * 16u + 15u;
+            while (d > g * 16u && cum + hist[d] < need) {
                 cum += hist[d];
                 d--;
             }
@@ -158,49 +178,58 @@ void main() {
         need = s_need;
         prefix = s_prefix;
     }
-    if (tid == 0u) s_key = prefix;
-    barrier();
-    uint key = s_key;
+    uint key = prefix;
     // Contiguous chunk per thread so the compaction order is deterministic.
     uint chunk = (nv + 255u) / 256u;
     uint b0 = min(tid * chunk, nv);
     uint b1 = min(b0 + chunk, nv);
     uint ngt = 0u;
     uint neq = 0u;
-    for (uint b = b0; b < b1; b++) {
-        uint kb = SCORE_BITS(t * pc.stride + b);
-        ngt += (kb > key) ? 1u : 0u;
-        neq += (kb == key) ? 1u : 0u;
+    for (uint b = b0; b < b1; b += LOADS) {
+        for (uint j = 0u; j < LOADS; j++) kb[j] = SCORE_BITS(row + min(b + j, nv - 1u));
+        for (uint j = 0u; j < LOADS; j++) {
+            ngt += (b + j < b1 && kb[j] > key) ? 1u : 0u;
+            neq += (b + j < b1 && kb[j] == key) ? 1u : 0u;
+        }
     }
     scan_gt[tid] = ngt;
     scan_eq[tid] = neq;
     barrier();
-    for (uint off = 1u; off < 256u; off <<= 1u) {
-        uint a = (tid >= off) ? scan_gt[tid - off] : 0u;
-        uint e = (tid >= off) ? scan_eq[tid - off] : 0u;
-        barrier();
-        scan_gt[tid] += a;
-        scan_eq[tid] += e;
-        barrier();
+    // Prefix sums over the threads in two steps: within 16 threads, then over the 16 groups.
+    uint g = tid / 16u;
+    uint gt_before = 0u;
+    uint eq_before = 0u;
+    for (uint j = g * 16u; j < tid; j++) {
+        gt_before += scan_gt[j];
+        eq_before += scan_eq[j];
     }
-    uint gt_before = scan_gt[tid] - ngt;
-    uint eq_before = scan_eq[tid] - neq;
-    if (tid == 255u) s_ngt = scan_gt[255];
+    if (tid % 16u == 15u) {
+        scan16_gt[g] = gt_before + ngt;
+        scan16_eq[g] = eq_before + neq;
+    }
     barrier();
-    uint total_gt = s_ngt;
+    uint total_gt = 0u;
+    for (uint j = 0u; j < 16u; j++) {
+        if (j == g) gt_before += total_gt;
+        if (j < g) eq_before += scan16_eq[j];
+        total_gt += scan16_gt[j];
+    }
     uint quota = pc.top - total_gt;
     uint gslot = gt_before;
     uint eslot = total_gt + eq_before;
     uint eq_taken = eq_before;
-    for (uint b = b0; b < b1; b++) {
-        uint kb = SCORE_BITS(t * pc.stride + b);
-        if (kb > key) {
-            ids[(pc.tok_off + t) * pc.top + gslot] = b;
-            gslot++;
-        } else if (kb == key && eq_taken < quota) {
-            ids[(pc.tok_off + t) * pc.top + eslot] = b;
-            eslot++;
-            eq_taken++;
+    for (uint b = b0; b < b1; b += LOADS) {
+        for (uint j = 0u; j < LOADS; j++) kb[j] = SCORE_BITS(row + min(b + j, nv - 1u));
+        for (uint j = 0u; j < LOADS; j++) {
+            if (b + j >= b1) continue;
+            if (kb[j] > key) {
+                ids[(pc.tok_off + t) * pc.top + gslot] = b + j;
+                gslot++;
+            } else if (kb[j] == key && eq_taken < quota) {
+                ids[(pc.tok_off + t) * pc.top + eslot] = b + j;
+                eslot++;
+                eq_taken++;
+            }
         }
     }
     if (tid == 0u) cnt[pc.tok_off + t] = pc.top;

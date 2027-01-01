@@ -1621,6 +1621,108 @@ fn vk_qwen4_indexer_matches_cpu() {
     }
 }
 
+/// The selection `idx_topk` makes, in its order: the blocks above the `top`-th largest score by index, then the lowest
+/// blocks at that score.
+fn idx_topk_cpu(score: &[f32], top: usize) -> Vec<u32> {
+    if score.len() <= top {
+        return (0..score.len() as u32).collect();
+    }
+    let mut sorted = score.to_vec();
+    sorted.sort_unstable_by(|a, b| b.total_cmp(a));
+    let key = sorted[top - 1];
+    let (mut ids, mut ties) = (Vec::new(), Vec::new());
+    for (b, s) in score.iter().enumerate() {
+        match s.total_cmp(&key) {
+            std::cmp::Ordering::Greater => ids.push(b as u32),
+            std::cmp::Ordering::Equal => ties.push(b as u32),
+            std::cmp::Ordering::Less => {}
+        }
+    }
+    ids.extend(ties);
+    ids.truncate(top);
+    ids
+}
+
+/// `idx_topk` and `idx_topk_signed` on prepared scores, from 1 to 131072 blocks: the ids of the CPU selection in the same
+/// order, the same counts, and nothing written outside the token's rows.
+#[test]
+fn vk_idx_topk_matches_cpu() {
+    let c = ctx();
+    let mut rng = Lcg(1919);
+    // Token t sees nv0 + t blocks (one position per block); its output is row tok_off + t.
+    let (rows, tok_off) = (3usize, 2usize);
+    let out_rows = tok_off + rows + 1;
+    let mk = |n: usize| c.create_device_buffer((n * 4) as u64).unwrap();
+    for nv0 in [1usize, 255, 256, 257, 511, 512, 513, 2049, 28_906, 131_070] {
+        let stride = nv0 + rows;
+        let b_score = mk(rows * stride);
+        for pattern in 0..9 {
+            let score: Vec<f32> = (0..rows * stride)
+                .map(|i| match pattern {
+                    0 => rng.f().abs() * 3.0,
+                    // As the indexer's sums of clipped products: many zeros.
+                    1 => rng.f().max(0.0),
+                    2 => 0.0,
+                    3 => 1.5,
+                    // Ties across the threshold.
+                    4 => (rng.next() % 8) as f32 * 0.25,
+                    // Fewer positive scores than blocks to keep.
+                    5 => ((i % stride) % 97 == 5) as u32 as f32,
+                    6 => (i % stride) as f32,
+                    // Neighbouring floats, which only the last radix passes tell apart.
+                    7 => f32::from_bits(1.0f32.to_bits() + rng.next() % 700),
+                    // Any finite positive float: all buckets of every pass.
+                    _ => f32::from_bits(rng.next() % 0x7f80_0000),
+                })
+                .collect();
+            // The same scores, some of them negative, and their keys as `idx_score_signed` writes them.
+            let mixed: Vec<f32> = score
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| if pattern == 3 || i % 5 < 3 { -s } else { s })
+                .collect();
+            let keys = mixed.iter().map(|s| s.to_bits());
+            let keys: Vec<u32> = keys.map(|u| if u >> 31 != 0 { !u } else { u | 0x8000_0000 }).collect();
+            let plain: Vec<u32> = score.iter().map(|s| s.to_bits()).collect();
+            let p = &c.pipelines;
+            for (pipe, score, bits, large_top) in [(&p.idx_topk, &score, &plain, 512usize), (&p.idx_topk_signed, &mixed, &keys, 2048)] {
+                c.upload(&b_score, 0, bytemuck::cast_slice(bits)).unwrap();
+                let (small, large) = ([2048usize, 512, 16, 1], [large_top]);
+                let tops: &[usize] = if nv0 <= 2049 { &small } else { &large };
+                for &top in tops {
+                    let (b_ids, b_cnt) = (mk(out_rows * top), mk(out_rows));
+                    let mut ids = vec![u32::MAX; out_rows * top];
+                    let mut cnt = vec![u32::MAX; out_rows];
+                    c.upload(&b_ids, 0, bytemuck::cast_slice(&ids)).unwrap();
+                    c.upload(&b_cnt, 0, bytemuck::cast_slice(&cnt)).unwrap();
+                    let (mut want_ids, mut want_cnt) = (ids.clone(), cnt.clone());
+                    for t in 0..rows {
+                        let sel = idx_topk_cpu(&score[t * stride..t * stride + nv0 + t], top);
+                        want_cnt[tok_off + t] = sel.len() as u32;
+                        want_ids[(tok_off + t) * top..][..sel.len()].copy_from_slice(&sel);
+                    }
+                    let pc = [nv0 as u32 - 1, 1, top as u32, 4, 128, stride as u32, 0, tok_off as u32];
+                    let mut rec = c.begin();
+                    rec.dispatch_raw(
+                        pipe,
+                        &[b_score.buf, b_score.buf, b_score.buf, b_ids.buf, b_cnt.buf],
+                        bytemuck::cast_slice(&pc),
+                        rows as u32,
+                        1,
+                        1,
+                    );
+                    rec.finish_and_wait().unwrap();
+                    c.download(&b_ids, 0, bytemuck::cast_slice_mut(&mut ids)).unwrap();
+                    c.download(&b_cnt, 0, bytemuck::cast_slice_mut(&mut cnt)).unwrap();
+                    let what = format!("{}, {nv0} blocks, pattern {pattern}, top {top}", pipe.name);
+                    assert_eq!(cnt, want_cnt, "{what}: counts");
+                    assert!(ids == want_ids, "{what}: ids");
+                }
+            }
+        }
+    }
+}
+
 /// Qwen4 sparse attention with every block selected equals dense attention over the same Q8 KV cache.
 #[test]
 fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
