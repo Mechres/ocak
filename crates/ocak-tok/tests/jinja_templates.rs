@@ -1,6 +1,6 @@
 //! Real chat templates of popular model families (copied from their tokenizer_config.json),
 //! rendered through the Jinja path.
-use ocak_tok::template::{render_resolved, resolve_template, JinjaTemplate};
+use ocak_tok::template::{render_resolved, render_resolved_effort, resolve_template, JinjaTemplate};
 use ocak_tok::{ChatMessage, TemplateFamily};
 
 fn conv(system: bool) -> Vec<ChatMessage> {
@@ -107,4 +107,23 @@ fn json_keys_keep_their_order() {
     let t = JinjaTemplate::new("{{ v | tojson }}{% for k in v %} {{ k }}{% endfor %}", "", "").unwrap();
     let v = serde_json::json!({ "v": { "b": { "z": 1, "y": 2 }, "a": 3 } });
     assert_eq!(t.render_values(&v).unwrap(), r#"{"b": {"z": 1, "y": 2}, "a": 3} b a"#);
+}
+
+/// Qwen4's template raises for OpenAI's `medium`, and for an effort while thinking is off.
+#[test]
+fn an_effort_the_template_refuses_is_left_out() {
+    let src = include_str!("templates/Qwen4-35B-A3B.jinja");
+    let (fam, j) = resolve_template(Some(src), "", "<|im_end|>", false);
+    assert_eq!(fam, TemplateFamily::Jinja);
+    for (think, effort, used) in [
+        (true, None, "high"),
+        (true, Some("low"), "low"),
+        (true, Some("medium"), "high"),
+        (false, Some("high"), "off"),
+    ] {
+        let out = render_resolved_effort(fam, j.as_deref(), &conv(true), true, think, effort);
+        let head = format!("<|im_start|>system\nReasoning effort is set to {used}.");
+        assert!(out.starts_with(&head), "{think} {effort:?}: {out}");
+        in_order(&out);
+    }
 }

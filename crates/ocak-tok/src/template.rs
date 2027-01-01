@@ -1095,7 +1095,8 @@ pub fn render_resolved(
     render_resolved_effort(fam, jinja, messages, add_generation_prompt, enable_thinking, None)
 }
 
-/// `render_resolved` with a `reasoning_effort` for templates that take one (see `JinjaTemplate::render_with`).
+/// `render_resolved` with a `reasoning_effort` for templates that take one (see `JinjaTemplate::render_with`). An effort
+/// that the template refuses is left out.
 pub fn render_resolved_effort(
     fam: TemplateFamily,
     jinja: Option<&JinjaTemplate>,
@@ -1125,6 +1126,11 @@ pub fn render_resolved_effort(
             if let Ok(s) = t.render_with(&merged, add_generation_prompt, enable_thinking, reasoning_effort) {
                 return s;
             }
+        }
+        // A template may refuse only the effort (Qwen4 does not know `medium`).
+        if let Some(effort) = reasoning_effort {
+            eprintln!("ocak: chat template render failed with reasoning effort {effort:?} ({why}); trying without it");
+            return render_resolved_effort(fam, jinja, messages, add_generation_prompt, enable_thinking, None);
         }
         eprintln!("ocak: chat template render failed ({why}); using raw layout");
         return render(TemplateFamily::Raw, messages, add_generation_prompt, enable_thinking);
