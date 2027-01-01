@@ -1176,6 +1176,102 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
+        self.attn_sparse_impl(
+            q,
+            kv,
+            None,
+            layer_kv_off,
+            page_table,
+            ids,
+            cnt,
+            out,
+            row,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            kpool,
+            top,
+            scale,
+            batch,
+            true,
+        );
+    }
+
+    /// `attn_sparse` over an RBA VRAM bank `kv_bank` with transparent fallback to `kv_cold` (Host GTT)
+    /// for any page still marked `0xFFFFFFFF` in `page_table` (e.g. during sub-sliced prefill or
+    /// `bt = 3..4` speculative verify). Reads `q`, `ids`, `cnt`, and `out` starting at token row `row`.
+    /// Set `allow_split = true` only when the whole attention call is a decode/verify batch (`bt <= 4`),
+    /// and `false` for prefill sub-slices so even a `1..=4`-token tail slice stays bit-exact with prefill.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse_rba_from(
+        &mut self,
+        q: &Buffer,
+        kv_bank: &Buffer,
+        kv_cold: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        out: &Buffer,
+        row: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        batch: u32,
+        allow_split: bool,
+    ) {
+        self.attn_sparse_impl(
+            q,
+            kv_bank,
+            Some(kv_cold),
+            layer_kv_off,
+            page_table,
+            ids,
+            cnt,
+            out,
+            row,
+            row,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            kpool,
+            top,
+            scale,
+            batch,
+            allow_split,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_sparse_impl(
+        &mut self,
+        q: &Buffer,
+        kv: &Buffer,
+        kv_cold: Option<&Buffer>,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        out: &Buffer,
+        row: u32,
+        cnt_off: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        batch: u32,
+        allow_split: bool,
+    ) {
         assert_eq!(head_dim, 256, "attn_sparse is written for 256-wide heads");
         // The shader takes 8 query heads per KV head: more of them on a single KV head run as several passes.
         let passes = n_heads / n_kv_heads / 8;
@@ -1188,9 +1284,10 @@ impl<'a> Recorder<'a> {
         // Decode-sized batches would run only `n_kv_heads * batch` workgroups, each walking the whole context:
         // split the positions over several workgroups and merge their partial softmax states.
         let stride = head_dim + 2;
-        // 16 splits for decode-sized batches, unless their partials would not fit the context's scratch.
+        // 16 splits for decode/verify batches (`allow_split && batch <= 4`), unless their partials would not fit
+        // the context's scratch (prefill sub-slices pass `allow_split = false` so tail slices match full prefill).
         let split_bytes = batch as u64 * n_heads as u64 * 16 * stride as u64 * 4;
-        let n_splits: u32 = if batch <= 4 && split_bytes <= self.ctx.attn_scratch_bytes {
+        let n_splits: u32 = if allow_split && batch <= 4 && split_bytes <= self.ctx.attn_scratch_bytes {
             16
         } else {
             1
@@ -1218,6 +1315,7 @@ impl<'a> Recorder<'a> {
                 scale.to_bits(),
                 n_splits,
                 scratch_off + pass * 8 * n_splits * stride,
+                cnt_off,
             ]
         };
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
@@ -1226,15 +1324,31 @@ impl<'a> Recorder<'a> {
         }
         for pass in 0..passes {
             let heads = (row_off + (pass * 8 * head_dim) as u64) * 4;
-            self.dispatch_at(
-                self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
-                &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
-                &[heads, 0, 0, ids_off, 0, heads],
-                bytemuck::cast_slice(&pc(pass)),
-                n_kv_heads,
-                batch,
-                n_splits,
-            );
+            if let Some(cold) = kv_cold {
+                self.dispatch_at(
+                    self.ctx
+                        .pipelines
+                        .attn_sparse_rba
+                        .as_ref()
+                        .expect("attn_sparse_rba requires shaderFloat16"),
+                    &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch, cold.buf],
+                    &[heads, 0, 0, ids_off, 0, heads, 0, 0],
+                    bytemuck::cast_slice(&pc(pass)),
+                    n_kv_heads,
+                    batch,
+                    n_splits,
+                );
+            } else {
+                self.dispatch_at(
+                    self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
+                    &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
+                    &[heads, 0, 0, ids_off, 0, heads],
+                    bytemuck::cast_slice(&pc(pass)),
+                    n_kv_heads,
+                    batch,
+                    n_splits,
+                );
+            }
         }
         if n_splits > 1 {
             self.dep_barrier();

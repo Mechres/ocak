@@ -1,0 +1,19 @@
+#version 460
+// Copies the KV pages listed in misses[1 .. 1 + 2 * misses[0]] from kv_cold (Host GTT)
+// into kv_bank (VRAM). One workgroup of 256 threads per page; surplus groups exit immediately.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Misses { uint misses[]; };
+layout(set = 0, binding = 1) readonly buffer Cold { uvec4 cold[]; };
+layout(set = 0, binding = 2) writeonly buffer Bank { uvec4 bank[]; };
+layout(push_constant) uniform PC { uint page_vec4; } pc;
+void main() {
+    uint j = gl_WorkGroupID.x;
+    if (j >= misses[0]) return;
+    uint pg = misses[1u + 2u * j];
+    uint slot = misses[2u + 2u * j];
+    uint src = pg * pc.page_vec4;
+    uint dst = slot * pc.page_vec4;
+    for (uint i = gl_LocalInvocationID.x; i < pc.page_vec4; i += 256u) {
+        bank[dst + i] = cold[src + i];
+    }
+}

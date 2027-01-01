@@ -173,14 +173,20 @@ pub(crate) struct Pipelines {
     pub(crate) hc_combine_add: PipelineBundle,
     pub(crate) hc_combine_add4: PipelineBundle,
     pub(crate) idx_pool: PipelineBundle,
+    pub(crate) idx_pool_f16: PipelineBundle,
     pub(crate) idx_topk: PipelineBundle,
     pub(crate) idx_score: PipelineBundle,
     pub(crate) idx_score4: PipelineBundle,
+    pub(crate) idx_score_f16: PipelineBundle,
+    pub(crate) idx_score4_f16: PipelineBundle,
     pub(crate) idx_score_signed: PipelineBundle,
     pub(crate) idx_score4_signed: PipelineBundle,
     pub(crate) idx_topk_signed: PipelineBundle,
+    pub(crate) rba_resolve: PipelineBundle,
+    pub(crate) rba_admit: PipelineBundle,
     pub(crate) layernorm_rows_f16: PipelineBundle,
     pub(crate) attn_sparse: Option<PipelineBundle>,
+    pub(crate) attn_sparse_rba: Option<PipelineBundle>,
     pub(crate) split_qg: PipelineBundle,
     pub(crate) mul_sigmoid: PipelineBundle,
     pub(crate) mul_head_sigmoid: PipelineBundle,
@@ -434,12 +440,17 @@ impl Pipelines {
             &self.hc_combine_add,
             &self.hc_combine_add4,
             &self.idx_pool,
+            &self.idx_pool_f16,
             &self.idx_topk,
             &self.idx_score,
             &self.idx_score4,
+            &self.idx_score_f16,
+            &self.idx_score4_f16,
             &self.idx_score_signed,
             &self.idx_score4_signed,
             &self.idx_topk_signed,
+            &self.rba_resolve,
+            &self.rba_admit,
             &self.layernorm_rows_f16,
             &self.split_qg,
             &self.mul_sigmoid,
@@ -540,6 +551,7 @@ impl Pipelines {
         .chain(self.qmv_id_down_sum_q4_k.iter())
         .chain(self.qmv_bf16_v2.iter())
         .chain(self.attn_sparse.iter())
+        .chain(self.attn_sparse_rba.iter())
         .chain(self.attention_prefill_128_f2.iter())
         .chain(self.mla_attn_prefill_f2.iter())
         .chain(self.mla_mha_prefill.iter().map(|(p, _)| p))
@@ -727,8 +739,8 @@ impl Pipelines {
                 // They have no subgroup operations, so any width gives the same result.
                 Sg32Policy::AllButMatmuls => !name.starts_with("qmm"),
                 // Not the grouped MoE matmuls (qmmqg_*): 1-2% slower in 32 lanes (Xing / Inkling prefill).
-                Sg32Policy::DenseMatmuls => name == "attn_sparse" || (name.starts_with("qmmq") && !name.starts_with("qmmqg")),
-                Sg32Policy::SparseAttn => name == "attn_sparse",
+                Sg32Policy::DenseMatmuls => name.starts_with("attn_sparse") || (name.starts_with("qmmq") && !name.starts_with("qmmqg")),
+                Sg32Policy::SparseAttn => name.starts_with("attn_sparse"),
                 Sg32Policy::None => false,
             };
             build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, false, cache)
@@ -943,10 +955,23 @@ impl Pipelines {
                 4,
                 8,
             )?,
-            idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 4, 36)?,
+            idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 4, 40)?,
+            idx_pool_f16: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool_f16.spv")), "idx_pool_f16", 4, 40)?,
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
+            idx_score_f16: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/idx_score_f16.spv")),
+                "idx_score_f16",
+                5,
+                32,
+            )?,
+            idx_score4_f16: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4_f16.spv")),
+                "idx_score4_f16",
+                5,
+                32,
+            )?,
             idx_score_signed: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/idx_score_signed.spv")),
                 "idx_score_signed",
@@ -965,6 +990,8 @@ impl Pipelines {
                 5,
                 32,
             )?,
+            rba_resolve: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_resolve.spv")), "rba_resolve", 5, 36)?,
+            rba_admit: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_admit.spv")), "rba_admit", 3, 4)?,
             layernorm_rows_f16: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows_f16.spv")),
                 "layernorm_rows_f16",
@@ -974,9 +1001,16 @@ impl Pipelines {
             attn_sparse: if !has_fp16 {
                 None
             } else if has_mixed_dot {
-                Some(bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?)
+                Some(bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 44)?)
             } else {
-                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?)
+                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 44)?)
+            },
+            attn_sparse_rba: if !has_fp16 {
+                None
+            } else if has_mixed_dot {
+                Some(bp(kv_spv!("attn_sparse_rba_f2"), "attn_sparse_rba", 8, 44)?)
+            } else {
+                Some(bp(kv_spv!("attn_sparse_rba"), "attn_sparse_rba", 8, 44)?)
             },
             gated_rms_norm: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/gated_rms_norm.spv")),

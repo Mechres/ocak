@@ -1737,6 +1737,30 @@ impl<'a> Recorder<'a> {
         eps: f32,
         sections: [u32; 3],
     ) {
+        self.idx_pool_ext(
+            raw, w, pooled, pos3, b_lo, n_blocks, kpool, dim, n_rot, base, eps, sections, 0, false,
+        );
+    }
+
+    /// Extended `idx_pool` supporting ring-buffered `raw` (`raw_ring_toks > 0`) and packed FP16 `pooled` (`pooled_f16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_pool_ext(
+        &mut self,
+        raw: &Buffer,
+        w: &Buffer,
+        pooled: &Buffer,
+        pos3: &Buffer,
+        b_lo: u32,
+        n_blocks: u32,
+        kpool: u32,
+        dim: u32,
+        n_rot: u32,
+        base: f32,
+        eps: f32,
+        sections: [u32; 3],
+        raw_ring_toks: u32,
+        pooled_f16: bool,
+    ) {
         assert_eq!(dim, 128, "idx_pool is written for 128-wide indexer keys");
         let pc = [
             b_lo,
@@ -1748,9 +1772,15 @@ impl<'a> Recorder<'a> {
             sections[0],
             sections[1],
             sections[2],
+            raw_ring_toks,
         ];
+        let pipe = if pooled_f16 {
+            &self.ctx.pipelines.idx_pool_f16
+        } else {
+            &self.ctx.pipelines.idx_pool
+        };
         self.dispatch_raw(
-            &self.ctx.pipelines.idx_pool,
+            pipe,
             &[raw.buf, w.buf, pooled.buf, pos3.buf],
             bytemuck::cast_slice(&pc),
             n_blocks,
@@ -1777,14 +1807,39 @@ impl<'a> Recorder<'a> {
         wscale: f32,
         batch: u32,
     ) {
+        self.idx_topk_ext(
+            q, pooled, score, ids, cnt, pos0, kpool, top, n_heads, dim, stride, wscale, batch, false,
+        );
+    }
+
+    /// Extended `idx_topk` supporting packed FP16 `pooled` keys (`pooled_f16`) and dynamic `score` row slicing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn idx_topk_ext(
+        &mut self,
+        q: &Buffer,
+        pooled: &Buffer,
+        score: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        n_heads: u32,
+        dim: u32,
+        stride: u32,
+        wscale: f32,
+        batch: u32,
+        pooled_f16: bool,
+    ) {
         assert!(
             n_heads * dim <= 1024 && n_heads <= 8,
             "idx_topk keeps q in 1024 floats of shared memory and at most 8 heads"
         );
         // Scores first, spread over (tokens, 64-block tiles) so concurrent workgroups share
         // pooled-key tiles in L2; the last token sees the most blocks. The score buffer holds
-        // only idx_score_slice() token rows, so long batches loop over slices (tok_off in pc).
-        let slice = crate::select::idx_score_slice().max(1);
+        // at most `score.size() / (4 * stride)` token rows (bounded <= 64 MiB), so long batches loop over slices.
+        let buf_rows = (score.size() / 4 / (stride as u64).max(1)).max(1);
+        let slice = (crate::select::idx_score_slice() as u64).min(buf_rows).max(1) as u32;
         let mut base = 0u32;
         while base < batch {
             let len = slice.min(batch - base);
@@ -1793,10 +1848,12 @@ impl<'a> Recorder<'a> {
             if nv_max > top {
                 // Register-q variant for the Qwen4 indexer shape (4 heads x 128 dims); same scores. Picked where the
                 // driver reports 64-wide subgroups (RADV); the shader still handles a 32-wide launch.
-                let score_pipe = if n_heads == 4 && dim == 128 && self.ctx.subgroup_size == 64 {
-                    &self.ctx.pipelines.idx_score4
-                } else {
-                    &self.ctx.pipelines.idx_score
+                let nh4 = n_heads == 4 && dim == 128 && self.ctx.subgroup_size == 64;
+                let score_pipe = match (pooled_f16, nh4) {
+                    (true, true) => &self.ctx.pipelines.idx_score4_f16,
+                    (true, false) => &self.ctx.pipelines.idx_score_f16,
+                    (false, true) => &self.ctx.pipelines.idx_score4,
+                    (false, false) => &self.ctx.pipelines.idx_score,
                 };
                 self.dispatch_raw(
                     score_pipe,
@@ -1821,6 +1878,92 @@ impl<'a> Recorder<'a> {
             }
             base += len;
         }
+    }
+
+    /// Resolves sparse-attention KV pages (`ids`/`cnt` + tail + `dirty_lo..=dirty_hi`) into the VRAM
+    /// RBA bank (`pt_vram` / `state`) and writes `(logical_page, bank_slot)` misses/refreshes to `misses`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rba_resolve(
+        &mut self,
+        ids: &Buffer,
+        cnt: &Buffer,
+        pt_vram: &Buffer,
+        state: &Buffer,
+        misses: &Buffer,
+        pos0: u32,
+        bt: u32,
+        kpool: u32,
+        top: u32,
+        n_slots: u32,
+        cap_pages: u32,
+        dirty_lo: u32,
+        dirty_hi: u32,
+    ) {
+        self.rba_resolve_at(
+            ids, cnt, pt_vram, state, misses, pos0, 0, bt, kpool, top, n_slots, cap_pages, dirty_lo, dirty_hi,
+        );
+    }
+
+    /// `rba_resolve` for token slice `tok_off .. tok_off + bt` inside a larger chunk's `ids`/`cnt` buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rba_resolve_at(
+        &mut self,
+        ids: &Buffer,
+        cnt: &Buffer,
+        pt_vram: &Buffer,
+        state: &Buffer,
+        misses: &Buffer,
+        pos0: u32,
+        tok_off: u32,
+        bt: u32,
+        kpool: u32,
+        top: u32,
+        n_slots: u32,
+        cap_pages: u32,
+        dirty_lo: u32,
+        dirty_hi: u32,
+    ) {
+        assert!(bt > 0 && n_slots <= 2048);
+        let pc = [pos0, bt, kpool, top, n_slots, cap_pages, dirty_lo, dirty_hi, tok_off];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rba_resolve,
+            &[ids.buf, cnt.buf, pt_vram.buf, state.buf, misses.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            1,
+            1,
+        );
+    }
+
+    /// Invalidates all RBA VRAM bank slots holding logical page >= `from_page` (`0` clears the bank).
+    pub fn rba_invalidate(&mut self, pt_vram: &Buffer, state: &Buffer, from_page: u32, n_slots: u32, cap_pages: u32) {
+        assert!(n_slots <= 2048);
+        let pc = [0u32, 0u32, 0u32, 0u32, n_slots, cap_pages, from_page, 0u32, 0u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rba_resolve,
+            &[state.buf, state.buf, pt_vram.buf, state.buf, state.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            1,
+            1,
+        );
+    }
+
+    /// Copies the `(logical_page, bank_slot)` KV pages listed in `misses` from `kv_cold` (Host GTT)
+    /// into `kv_bank` (VRAM). Dispatches `max_copies` workgroups; surplus groups exit immediately.
+    pub fn rba_admit(&mut self, misses: &Buffer, kv_cold: &Buffer, kv_bank: &Buffer, page_vec4: u32, max_copies: u32) {
+        if max_copies == 0 {
+            return;
+        }
+        let pc = [page_vec4];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rba_admit,
+            &[misses.buf, kv_cold.buf, kv_bank.buf],
+            bytemuck::cast_slice(&pc),
+            max_copies,
+            1,
+            1,
+        );
     }
 
     /// LayerNorm of `rows` rows of `n` (even, at most 256) floats into packed f16 rows, from row `out_row` of `out` on.

@@ -195,7 +195,13 @@ fn plan_memory_with(
             (BackendKind::Vulkan, Some(plan)) => {
                 weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
                 vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
-                plan.page_bytes
+                let rba_cfg = crate::rba_kv::RbaConfig::from_env();
+                if plan.kpool > 0 && rba_cfg.active_for(max_ctx, !discrete) {
+                    budget_offset += plan.rba_bank_bytes(rba_cfg.pages) + (64 << 20);
+                    plan.rba_page_bytes()
+                } else {
+                    plan.page_bytes
+                }
             }
             _ => 0,
         }

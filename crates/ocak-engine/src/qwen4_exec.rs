@@ -1273,21 +1273,38 @@ pub struct Qwen4Mem {
     pub experts: u64,
     /// One layer's routed-expert tensors (also the size of the VRAM staging copies used for prefill).
     pub expert_layer: u64,
-    /// Activation scratch of the batched kernels.
+    /// Activation scratch of the batched kernels (includes fixed-size `ix.raw` ring buffers).
     pub scratch: u64,
-    /// KV cache plus VRAM-resident indexer caches per 16 tokens of context.
+    /// KV cache plus VRAM-resident indexer caches per 16 tokens of context (without RBA).
     pub page_bytes: u64,
-    /// Unpooled raw indexer keys per 16 tokens of context (stored in host-visible GTT unless `OCAK_QWEN4_RAW_GTT=0`).
+    /// Number of full-attention layers in the planned span.
+    pub n_full: u64,
+    /// Full KV bytes per 16 tokens across all full-attention layers in the span.
+    pub kv_page_bytes: u64,
+    /// Pooled indexer key bytes per 16 tokens across all full-attention layers (`f16` when `qwen4_pooled_f16()`).
+    pub pooled_page_bytes: u64,
+    /// Indexer block pooling ratio (`kpool`, 0 when model has no sparse indexer).
+    pub kpool: u64,
+    /// Unpooled raw indexer keys per 16 tokens of context (0 with ring-buffered `ix.raw`).
     pub raw_page_bytes: u64,
     /// Bytes per 16-token page of the largest single Vulkan buffer: one attention layer's KV (every layer has its own
     /// buffer, as do its indexer caches), which is what Vulkan's 4 GiB storage-buffer limit applies to.
     pub kv_buffer_page_bytes: u64,
 }
 
-/// True when Qwen4's unpooled raw indexer keys (`ix.raw`, written once per token and pooled once per 16 tokens)
-/// should live in host-visible GTT instead of VRAM. Default on; `OCAK_QWEN4_RAW_GTT=0` keeps them in VRAM.
+/// True when Qwen4's unpooled raw indexer keys (`ix.raw`) should live in host-visible GTT instead of VRAM.
+/// With ring-buffered `ix.raw` (~10–15 MiB total), keeping them in VRAM avoids PCIe writes per token;
+/// `OCAK_QWEN4_RAW_GTT=1` still allows forcing GTT if desired.
 pub(crate) fn qwen4_raw_in_gtt() -> bool {
-    !std::env::var("OCAK_QWEN4_RAW_GTT").is_ok_and(|v| v == "0")
+    std::env::var("OCAK_QWEN4_RAW_GTT").is_ok_and(|v| v == "1")
+}
+
+/// True when Qwen4's pooled indexer keys (`ix.pooled`) are stored packed as FP16 (`packHalf2x16`),
+/// halving VRAM (1.25 GiB -> 640 MiB at 1M) and doubling `idx_score` bandwidth. Opt-in (`OCAK_QWEN4_IDX_F16=1`)
+/// so default remains 100% bit-exact FP32 (FP16 rounding can occasionally flip a boundary top-512 tie-break).
+pub(crate) fn qwen4_pooled_f16() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_QWEN4_IDX_F16").is_ok_and(|v| v == "1"))
 }
 
 /// True when prefill overlaps the staging copy of the next host-resident layer's experts with the current layer's
@@ -1357,16 +1374,21 @@ impl Qwen4Mem {
             .and_then(|v| v.iter().copied().find(|&r| r > 0))
             .unwrap_or(0) as u64;
         let kv_buffer_page_bytes = crate::fit::kv_page_words(n_kv, hd) as u64 * 4;
-        let mut page = n_full * kv_buffer_page_bytes;
-        let mut raw_page_bytes = 0u64;
+        let kv_page_bytes = n_full * kv_buffer_page_bytes;
+        let mut page = kv_page_bytes;
+        let mut pooled_page_bytes = 0u64;
+        let mut raw_ring_vram = 0u64;
         if let Some(blocks) = 16u64.checked_div(kpool) {
-            raw_page_bytes = n_full * (16 * idx_dim * 4);
+            let elem_bytes = if qwen4_pooled_f16() { 2u64 } else { 4u64 };
+            pooled_page_bytes = n_full * (blocks * idx_dim * elem_bytes);
+            page += pooled_page_bytes;
+            // Fixed-size ring buffer per full layer (~1.5 MiB/layer instead of 5 GiB at 1M context).
             if !qwen4_raw_in_gtt() {
-                page += raw_page_bytes;
+                let ring_toks = (prefill_batch.max(1024) as u64 + 64).next_multiple_of(kpool.max(64));
+                raw_ring_vram = n_full * ring_toks * idx_dim * 4;
             }
-            page += n_full * (blocks * idx_dim * 4);
-            // The indexer's score scratch: one row of blocks per idx_score_slice() token
-            // (the buffer is sliced; see ocak_vk::idx_score_slice).
+            // The indexer's score scratch: one row of blocks per idx_score_slice() token, capped at 64 MiB
+            // in `vram_for_cap` (`page_bytes` keeps a conservative per-page upper bound at short contexts).
             let slice = {
                 #[cfg(feature = "vulkan")]
                 {
@@ -1374,7 +1396,7 @@ impl Qwen4Mem {
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
-                    512usize
+                    128usize
                 }
             };
             page += (prefill_batch.min(slice) as u64) * blocks * 4;
@@ -1383,12 +1405,67 @@ impl Qwen4Mem {
             dense,
             experts,
             expert_layer,
-            // Activation Bufs scale with `prefill_batch`: 416 MiB at 1024, 832 MiB at 2048, 1248 MiB at 3072.
-            scratch: (416 << 20) * (prefill_batch as u64).div_ceil(1024).max(1),
+            // Activation Bufs scale with `prefill_batch`: 416 MiB at 1024, 832 MiB at 2048, 1248 MiB at 3072,
+            // plus the small fixed `ix.raw` ring buffers.
+            scratch: (416 << 20) * (prefill_batch as u64).div_ceil(1024).max(1) + raw_ring_vram,
             page_bytes: page,
-            raw_page_bytes,
+            n_full,
+            kv_page_bytes,
+            pooled_page_bytes,
+            kpool,
+            raw_page_bytes: 0,
             kv_buffer_page_bytes,
         })
+    }
+
+    /// Fixed VRAM cost of the RBA page bank across all full-attention layers in this span.
+    pub fn rba_bank_bytes(&self, rba_pages: usize) -> u64 {
+        let bank = rba_pages as u64 * self.kv_buffer_page_bytes;
+        let state = (4 + 2 * rba_pages as u64) * 4;
+        self.n_full * (bank + state)
+    }
+
+    /// Incremental VRAM per 16 tokens when RBA keeps the full KV in cold host/GTT memory:
+    /// pooled indexer keys + `pt_vram` (1 u32/page/layer) + `pos3_all` (12 B/tok).
+    pub fn rba_page_bytes(&self) -> u64 {
+        self.pooled_page_bytes + self.n_full * 4 + 16 * 12
+    }
+
+    /// Exact VRAM taken by sequence caches + `idx_score` scratch at context `cap`.
+    /// When `rba_pages` is `Some(s)`, KV lives in cold GTT and only the fixed `s`-page VRAM bank +
+    /// per-layer `pt_vram` live in VRAM.
+    pub fn vram_for_cap(&self, cap: usize, rba_pages: Option<usize>, prefill_batch: usize) -> u64 {
+        let pages = cap.div_ceil(16) as u64 + 1;
+        let kv_vram = match rba_pages {
+            Some(s) => self.rba_bank_bytes(s) + self.n_full * pages * 4,
+            None => pages * self.kv_page_bytes,
+        };
+        let (pooled_vram, score_vram) = if let Some(b_cap) = (cap as u64).checked_div(self.kpool) {
+            let blocks = b_cap + 8;
+            let per_page_blocks = (16u64 / self.kpool).max(1);
+            let per_block = self.pooled_page_bytes / per_page_blocks;
+            let rows = {
+                #[cfg(feature = "vulkan")]
+                {
+                    ocak_vk::idx_score_rows(cap, self.kpool as usize, prefill_batch) as u64
+                }
+                #[cfg(not(feature = "vulkan"))]
+                {
+                    let max_by_mem = ((64u64 << 20) / (blocks.max(1) * 4)).max(1);
+                    128u64.min(prefill_batch.max(1) as u64).min(max_by_mem).max(1)
+                }
+            };
+            (blocks * per_block, rows * blocks * 4)
+        } else {
+            (0, 0)
+        };
+        let pos3_vram = (cap as u64 + prefill_batch as u64) * 12;
+        kv_vram + pooled_vram + score_vram + pos3_vram
+    }
+
+    /// Host GTT memory taken by the cold KV cache at capacity `cap` when RBA is active.
+    pub fn cold_kv_bytes(&self, cap: usize) -> u64 {
+        (cap.div_ceil(16) as u64 + 1) * self.kv_page_bytes
     }
 
     /// VRAM to leave free for the Vulkan vision encoder (about 0.8 GB of weights and activations that load after the

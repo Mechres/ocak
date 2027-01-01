@@ -22,6 +22,12 @@ layout(set = 0, binding = 3) readonly buffer IDS { uint ids[]; };
 layout(set = 0, binding = 4) readonly buffer CNT { uint cnt[]; };
 layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
 layout(set = 0, binding = 6) writeonly buffer PART { float part[]; };
+#ifdef RBA_COLD
+layout(set = 0, binding = 7) readonly buffer KV_COLD { uint kv_cold[]; };
+#define KV_RD(cold, idx) ((cold) ? kv_cold[idx] : kv[idx])
+#else
+#define KV_RD(cold, idx) kv[idx]
+#endif
 layout(push_constant) uniform PC {
     uint layer_kv_off;
     uint n_heads;
@@ -33,6 +39,7 @@ layout(push_constant) uniform PC {
     float scale;
     uint n_splits;     // 1: write the normalized output; > 1: split-K, one partial state per (token, head, split)
     uint scratch_off;  // float offset of the partials (merged afterwards by attention_merge)
+    uint cnt_off;      // offset into cnt[] when dispatching a sub-slice of a prefill chunk
 } pc;
 #define NG 8u
 #define G 8u
@@ -45,23 +52,23 @@ shared float sm_l[NG][G];
 shared vec4 sm_acc[NG][64];
 
 // 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
-vec4 q2_quad(uint base, uint w) {
+vec4 q2_quad(bool cold, uint base, uint w) {
     uint blk = w >> 3u;
     uint sub = w & 7u;
-    uint b = (kv[base + blk * 3u + (sub >> 2u)] >> (8u * (sub & 3u))) & 0xFFu;
-    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    uint b = (KV_RD(cold, base + blk * 3u + (sub >> 2u)) >> (8u * (sub & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(KV_RD(cold, base + blk * 3u + 2u));
     return vec4(float(b & 3u) - 1.5, float((b >> 2u) & 3u) - 1.5, float((b >> 4u) & 3u) - 1.5, float(b >> 6u) - 1.5) * d;
 }
-vec4 q4_quad(uint base, uint w) {
+vec4 q4_quad(bool cold, uint base, uint w) {
     uint blk = w >> 3u;
-    uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
-    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    uint h = (KV_RD(cold, base + blk * 5u + ((w & 7u) >> 1u)) >> (16u * (w & 1u))) & 0xFFFFu;
+    float d = uintBitsToFloat(KV_RD(cold, base + blk * 5u + 4u));
     return vec4(float(int(h & 15u) - 8), float(int((h >> 4u) & 15u) - 8), float(int((h >> 8u) & 15u) - 8), float(int(h >> 12u) - 8)) * d;
 }
-vec4 q8_quad(uint base, uint w) {
+vec4 q8_quad(bool cold, uint base, uint w) {
     uint blk = w >> 3u;
-    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
-    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
+    vec4 qv = unpackSnorm4x8(KV_RD(cold, base + blk * 9u + (w & 7u)));
+    float d = uintBitsToFloat(KV_RD(cold, base + blk * 9u + 8u)) * 127.0;
     return qv * d;
 }
 #ifdef KV_K4
@@ -89,7 +96,7 @@ void main() {
     uint wave = tid >> 5u;
     uint lane = tid & 31u;
     uint r = pc.pos0 + t;
-    uint nb = cnt[t];
+    uint nb = cnt[pc.cnt_off + t];
     uint nsel_tok = nb * pc.kpool;
     uint n_tail = (r + 1u) % pc.kpool;
     uint ntok = nsel_tok + n_tail;
@@ -132,7 +139,14 @@ void main() {
             // only holds for 32-lane subgroups (the pipeline asks for them where the driver allows it).
             if (gl_SubgroupSize == 32u) ic = subgroupBroadcastFirst(ic);
             uint p = (ic < nsel_tok) ? ids[t * pc.top + ic / pc.kpool] * pc.kpool + (ic % pc.kpool) : r + 1u - n_tail + (ic - nsel_tok);
-            uint page = pt[p >> 4u];
+            uint log_page = p >> 4u;
+            uint page = pt[log_page];
+#ifdef RBA_COLD
+            bool use_cold = (page == 0xFFFFFFFFu);
+            if (use_cold) page = log_page;
+#else
+            const bool use_cold = false;
+#endif
             uint slot = p & 15u;
             uint kb = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
             uint vb = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
@@ -140,12 +154,12 @@ void main() {
             for (uint g = 0u; g < G; g++) part[g] = 0.0;
             for (uint j = 0u; j < 2u; j++) {
                 uint w = lane + j * 32u;
-                f16vec4 k4 = f16vec4(DEC_K(kb, w));
+                f16vec4 k4 = f16vec4(DEC_K(use_cold, kb, w));
                 for (uint g = 0u; g < G; g++) {
                     part[g] = fdot2mix(qreg[g][2u * j], k4.xy, part[g]);
                     part[g] = fdot2mix(qreg[g][2u * j + 1u], k4.zw, part[g]);
                 }
-                f16vec4 v4 = f16vec4(DEC_V(vb, w));
+                f16vec4 v4 = f16vec4(DEC_V(use_cold, vb, w));
                 if ((kk & 1u) == 0u) {
                     v0[kk >> 1u][j].xz = v4.xy;
                     v1[kk >> 1u][j].xz = v4.zw;
