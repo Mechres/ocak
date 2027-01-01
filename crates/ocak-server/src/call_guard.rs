@@ -36,8 +36,9 @@ fn broken(text: &str) -> String {
 }
 
 /// Breaks the tags inside the values of `<function=NAME><parameter=KEY>VALUE</parameter>..</function>` blocks. A value ends
-/// at the first `</parameter>` after which the call goes on as the tool allows: with a parameter of the tool that is not
-/// there yet, or with the end of the function and then another one or nothing. None when the text is not of this form.
+/// at the first `</parameter>` after which the call goes on as the tool allows (`value_end`): with a parameter of the tool
+/// that is not there yet, or with the end of the function and then another one or nothing. None when the text is not of this
+/// form.
 fn break_values(body: &str, tools: &[ToolDef]) -> Option<String> {
     let mut out = String::with_capacity(body.len() + 16);
     let mut rest = body.trim();
@@ -51,16 +52,16 @@ fn break_values(body: &str, tools: &[ToolDef]) -> Option<String> {
         while !rest.starts_with(FUNCTION_END) {
             let (key, value) = rest.strip_prefix(PARAMETER)?.split_once('>')?;
             seen.push(key.trim());
-            let goes_on = |at: &usize| {
-                let after = value[at + PARAMETER_END.len()..].trim_start();
-                if let Some(next) = after.strip_prefix(FUNCTION_END) {
-                    let next = next.trim_start();
-                    return next.is_empty() || next.starts_with(FUNCTION);
-                }
-                let next = after.strip_prefix(PARAMETER).and_then(|t| t.split_once('>'));
-                next.is_some_and(|(k, _)| keys.contains_key(k.trim()) && !seen.contains(&k.trim()))
+            let over = |after: &str| {
+                let next = after.strip_prefix(FUNCTION_END).map(str::trim_start);
+                next.is_some_and(|t| t.is_empty() || t.starts_with(FUNCTION))
             };
-            let end = value.match_indices(PARAMETER_END).map(|(i, _)| i).find(goes_on)?;
+            let free = |k: &str| keys.contains_key(k) && !seen.contains(&k);
+            let field = |t: &str| {
+                let (k, v) = t.strip_prefix(PARAMETER)?.split_once('>')?;
+                Some((k.to_string(), t.len() - v.len()))
+            };
+            let end = value_end(value, [PARAMETER, PARAMETER_END], &over, &free, &field)?;
             out.push_str(&format!("{PARAMETER}{key}>{}{PARAMETER_END}\n", broken(&value[..end])));
             rest = value[end + PARAMETER_END.len()..].trim_start();
         }
@@ -113,12 +114,31 @@ fn break_gemma_values(body: &str, tools: &[ToolDef]) -> Option<String> {
     }
 }
 
-/// Where a value ends that stands before `close`: at the first `close` after which the call goes on as the tool allows.
-/// `next` reads the key that follows, if one does; `None` from it means the call ends there.
-fn value_end(value: &str, close: &str, free: &dyn Fn(&str) -> bool, next: &dyn Fn(&str) -> Option<String>) -> Option<usize> {
-    value.match_indices(close).map(|(i, _)| i).find(|i| {
-        let after = value[i + close.len()..].trim();
-        after.is_empty() || next(after).is_some_and(|k| free(k.trim()))
+/// Where a value ends that stands before `close`: at the first `close` after which the call goes on as the tool allows, so
+/// with the end of the call (`over`) or with a `free` key. `field` reads the key that follows and tells where its value
+/// begins. Keys that the tool does not have, or that are there already, may come in between, unless the value has an `open`
+/// itself: then they belong to the example that it quotes.
+fn value_end(
+    value: &str,
+    [open, close]: [&str; 2],
+    over: &dyn Fn(&str) -> bool,
+    free: &dyn Fn(&str) -> bool,
+    field: &dyn Fn(&str) -> Option<(String, usize)>,
+) -> Option<usize> {
+    let example = value.find(open).unwrap_or(value.len());
+    value.match_indices(close).map(|(i, _)| i).find(|&i| {
+        let mut after = value[i + close.len()..].trim_start();
+        while !over(after) {
+            let Some((key, at)) = field(after) else { return false };
+            if free(key.trim()) {
+                return true;
+            }
+            match after[at..].split_once(close) {
+                Some((_, next)) if i < example => after = next.trim_start(),
+                _ => return false,
+            }
+        }
+        true
     })
 }
 
@@ -150,7 +170,7 @@ fn break_listed(
         seen.push(key.trim().to_string());
         let value = &rest[at..];
         let free = |k: &str| keys.contains_key(k) && !seen.iter().any(|s| s == k);
-        let end = value_end(value, close, &free, &|t| field(t).map(|(k, _)| k))?;
+        let end = value_end(value, [open, close], &str::is_empty, &free, &field)?;
         out.push_str(&rest[..at]);
         // MiniCPM5 puts text in `<![CDATA[..]]>`, which the parser takes off.
         let text = &value[..end];
@@ -587,6 +607,54 @@ mod tests {
                 let args = json!({"path": "a.md", "text": text});
                 let reply = format!("Sure.\n{}", real(&call, dialect));
                 assert_eq!(written(&reply, dialect), ("Sure.".to_string(), vec![args]), "{dialect:?} {example}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_parameter_that_the_tool_does_not_have_does_not_join_the_value_before_it() {
+        // The start of a call of `write`, a parameter K with the value V, and the end.
+        let xml = (
+            "<tool_call>\n<function=write>\n",
+            "<parameter=K>\nV\n</parameter>\n",
+            "</function>\n</tool_call>",
+        );
+        let xing = "<param_key>K</param_key>\n<param_value>V</param_value>\n";
+        let cpm = ("<function name=\"write\">", "<param name=\"K\">V</param>", "</function>");
+        for (dialect, (head, param, end)) in [
+            (ToolDialect::Qwen4, xml),
+            (ToolDialect::QwenXml, xml),
+            (ToolDialect::Xing, ("<tool_call>write\n", xing, "</tool_call>")),
+            (
+                ToolDialect::ArgKey,
+                ("<tool_call>write\n", &xing.replace("param", "arg"), "</tool_call>"),
+            ),
+            (ToolDialect::MiniCpm5, cpm),
+        ] {
+            let field = |k: &str, v: &str| param.replace('K', k).replace('V', v);
+            let close = param.split_once('V').unwrap().1;
+            let check = |params: &[(&str, &str)], args: serde_json::Value| {
+                let params: String = params.iter().map(|(k, v)| field(k, v)).collect();
+                let reply = real(&format!("{head}{params}{end}"), dialect);
+                assert_eq!(written(&reply, dialect), (String::new(), vec![args]), "{dialect:?} {reply}");
+            };
+            let (path, note, mood) = (("path", "a.md"), ("note", "new"), ("mood", "good"));
+            check(&[path, note], json!({"path": "a.md", "note": "new"}));
+            check(
+                &[path, note, mood, ("text", "x")],
+                json!({"path": "a.md", "note": "new", "mood": "good", "text": "x"}),
+            );
+            // Given twice: the last one counts.
+            check(&[("path", "b.md"), path, ("text", "x")], json!({"path": "a.md", "text": "x"}));
+            // An example in a value keeps its parameters, also without the tag that opens it.
+            for text in [
+                format!("A\n{head}{}{}{end}\nB", field("tag", "1"), field("n", "2")),
+                format!("A{close}{}B", field("n", "2")),
+                format!("A {} then {} B", close.trim(), field("n", "2")),
+            ] {
+                let args = json!({"path": "a.md", "text": text});
+                check(&[path, ("text", &text)], args.clone());
+                check(&[("text", &text), path], args);
             }
         }
     }
