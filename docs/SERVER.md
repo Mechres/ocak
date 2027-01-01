@@ -77,7 +77,8 @@ port; Ocak does not implement Ollama's `/api/*` endpoints).
   Claude Code sends long system prompts and many tool definitions, so start `ocakd` with a
   context large enough for them (`--max-ctx 32768` or more if VRAM allows). If a prompt does
   not fit, `/v1/messages` returns the standard `prompt is too long` error, which makes Claude Code
-  compact the conversation.
+  compact the conversation. Its `x-anthropic-billing-header` line, which changes with the
+  conversation, is left out of the prompt, so that a new conversation can reuse the evaluated instructions.
 
 ## Request features
 
