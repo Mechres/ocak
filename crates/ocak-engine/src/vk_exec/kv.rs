@@ -3,7 +3,20 @@
 use super::*;
 
 /// `four`: the plane uses 4-bit blocks (5 words) instead of 8-bit ones (9 words).
-pub(super) fn dequant_q8_words(words: &[u32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [f32]) {
+/// Row of a KV page, in blocks of 32 values of `block_words` words (see `kv_row_words`): 9 (8 bits), 5 (4 bits) or 3
+/// (2 bits). The values stay rotated where the layout rotates them.
+pub(super) fn dequant_kv_row(words: &[u32], head_dim: usize, n_kv_heads: usize, block_words: u32, out: &mut [f32]) {
+    if block_words == 3 {
+        let blocks = head_dim.div_ceil(32);
+        for (i, v) in out.iter_mut().enumerate().take(n_kv_heads * head_dim) {
+            let (h, e) = (i / head_dim, i % head_dim);
+            let base = (h * blocks + e / 32) * 3;
+            let code = (words[base + e % 32 / 16] >> (2 * (e % 16))) & 3;
+            *v = (code as f32 - 1.5) * f32::from_bits(words[base + 2]);
+        }
+        return;
+    }
+    let four = block_words == 5;
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
     if four {
@@ -65,7 +78,30 @@ fn quant_q4_block(x: &[f32; 32]) -> (f32, [i32; 32]) {
     out
 }
 
-pub(super) fn quant_q8_words(vals: &[f32], head_dim: usize, n_kv_heads: usize, four: bool, out: &mut [u32]) {
+/// 2-bit block of values that come from one (levels -1.5, -0.5, 0.5 and 1.5 times the scale): finds its scale again, which
+/// `kv_write.comp` takes from the values before rounding.
+fn requant_q2_block(x: &[f32]) -> [u32; 3] {
+    let (lo, hi) = x.iter().fold((f32::MAX, 0f32), |(lo, hi), v| (lo.min(v.abs()), hi.max(v.abs())));
+    // Only one size of value: all of them can be the inner levels.
+    let d = (if lo > 0.66 * hi { 2.0 * hi } else { hi / 1.5 }).max(1e-20);
+    let mut out = [0xAAAA_AAAA, 0xAAAA_AAAA, d.to_bits()];
+    for (j, v) in x.iter().enumerate() {
+        let code = (v / d + 2.0).floor().clamp(0.0, 3.0) as u32;
+        let (w, at) = (j / 16, 2 * (j % 16));
+        out[w] = (out[w] & !(3 << at)) | (code << at);
+    }
+    out
+}
+
+pub(super) fn quant_kv_row(vals: &[f32], head_dim: usize, n_kv_heads: usize, block_words: u32, out: &mut [u32]) {
+    if block_words == 3 {
+        let heads = vals.chunks_exact(head_dim).take(n_kv_heads);
+        for (block, out) in heads.flat_map(|h| h.chunks(32)).zip(out.chunks_exact_mut(3)) {
+            out.copy_from_slice(&requant_q2_block(block));
+        }
+        return;
+    }
+    let four = block_words == 5;
     let pairs = head_dim / 2;
     let blocks = pairs.div_ceil(16);
     if four {
@@ -239,5 +275,47 @@ impl VkExec {
         }
         self.pt_last[..page_table.len()].copy_from_slice(page_table);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    /// A page that goes to disk and back keeps its values, in every layout and with heads that are no multiple of 32.
+    #[test]
+    fn kv_rows_survive_the_round_trip() {
+        for (hd, heads) in [(128usize, 2usize), (80, 3)] {
+            for (bw, err) in [(9u32, 0.01f32), (5, 0.16), (3, 1.6)] {
+                let words = heads * hd.div_ceil(32) * bw as usize;
+                let x: Vec<f32> = (0..heads * hd).map(|i| (i as f32 * 0.7).sin() * (1.0 + (i / 32) as f32)).collect();
+                let (mut w, mut once, mut twice) = (vec![0u32; words], vec![0f32; x.len()], vec![0f32; x.len()]);
+                if bw == 3 {
+                    // As `kv_write.comp` makes them: any codes and a scale per block.
+                    for (i, b) in w.chunks_exact_mut(3).enumerate() {
+                        b.copy_from_slice(&[0x1B2D_93C6u32.rotate_left(i as u32), 0xE471_0FA5, (0.3 + i as f32).to_bits()]);
+                    }
+                } else {
+                    quant_kv_row(&x, hd, heads, bw, &mut w);
+                }
+                dequant_kv_row(&w, hd, heads, bw, &mut once);
+                if bw != 3 {
+                    let most = x.iter().zip(&once).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(most < err * (1.0 + (x.len() / 32) as f32), "{bw}: {most}");
+                }
+                quant_kv_row(&once, hd, heads, bw, &mut w);
+                dequant_kv_row(&w, hd, heads, bw, &mut twice);
+                for (a, b) in once.iter().zip(&twice) {
+                    assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{bw} words, head {hd}: {a} became {b}");
+                }
+            }
+        }
+        // Blocks with one size of value, and zeros.
+        for x in [vec![0.5f32; 32], vec![-3.0; 20], vec![0.0; 32]] {
+            let (mut w, mut y) = ([0u32; 3], vec![0f32; x.len()]);
+            quant_kv_row(&x, x.len(), 1, 3, &mut w);
+            dequant_kv_row(&w, x.len(), 1, 3, &mut y);
+            assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-5), "{x:?} {y:?}");
+        }
     }
 }

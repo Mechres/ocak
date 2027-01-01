@@ -1571,7 +1571,10 @@ impl GemmaArgs<'_> {
         (!key.is_empty()).then_some(key)
     }
 
-    fn value(&mut self) -> Option<Value> {
+    fn value(&mut self, depth: usize) -> Option<Value> {
+        if depth > 64 {
+            return None;
+        }
         self.ws();
         let rest = &self.s[self.i..];
         if rest.starts_with(GEMMA_QUOTE) {
@@ -1588,7 +1591,7 @@ impl GemmaArgs<'_> {
                 if !self.eat(':') {
                     return None;
                 }
-                map.insert(k, self.value()?);
+                map.insert(k, self.value(depth + 1)?);
                 if self.eat(',') {
                     continue;
                 }
@@ -1602,7 +1605,7 @@ impl GemmaArgs<'_> {
                 return Some(Value::Array(items));
             }
             loop {
-                items.push(self.value()?);
+                items.push(self.value(depth + 1)?);
                 if self.eat(',') {
                     continue;
                 }
@@ -1632,7 +1635,7 @@ pub(crate) fn parse_gemma_call(body: &str, id_prefix: &str) -> Option<ParsedTool
         json!({})
     } else {
         let mut p = GemmaArgs { s: &rest[brace..], i: 0 };
-        let v = p.value()?;
+        let v = p.value(0)?;
         p.ws();
         if p.i != p.s.len() || !v.is_object() {
             return None;
@@ -3298,5 +3301,20 @@ mod tests {
         let (_, calls) = parse_tool_calls(raw, "call_", ToolDialect::Hermes, &defs);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments, json!({"hour": 7, "enabled": true}));
+    }
+}
+
+#[cfg(test)]
+mod gemma_depth_tests {
+    use super::parse_gemma_call;
+
+    #[test]
+    fn nested_arguments_have_a_limit() {
+        let call = |n: usize| format!("call:f{{a:{}1{}}}", "[".repeat(n), "]".repeat(n));
+        assert!(parse_gemma_call(&call(20), "").is_some());
+        for n in [100, 200_000] {
+            assert!(parse_gemma_call(&call(n), "").is_none());
+            assert!(parse_gemma_call(&format!("call:f{}", "{a:".repeat(n)), "").is_none());
+        }
     }
 }

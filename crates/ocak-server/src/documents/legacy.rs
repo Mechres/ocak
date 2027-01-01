@@ -4,6 +4,7 @@
 //!
 //! The formats are the [MS-DOC], [MS-XLS] and [MS-PPT] binary specifications; the readers follow the shortest path to
 //! the text and tolerate damage by stopping at the first record they cannot place.
+use super::text_fits;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 
@@ -127,6 +128,8 @@ fn word(ole: &mut Ole) -> Result<String, String> {
             continue;
         }
         let len = cp1.min(ccp_text) - cp0;
+        // Pieces may name the same bytes again.
+        text_fits(units.len() + len)?;
         let fc = u32_at(plc, 4 * (pieces + 1) + 8 * i + 2).ok_or_else(bad)?;
         if fc & 0x4000_0000 != 0 {
             // 8-bit characters (code page 1252), stored at half the offset.
@@ -395,12 +398,13 @@ fn excel(ole: &mut Ole) -> Result<String, String> {
         }
     }
     let mut out = String::new();
-    let mut total_cells = 0usize;
+    let (mut total_cells, mut total_bytes) = (0usize, 0usize);
     for (name, off) in sheets {
         out.push_str(&format!("[sheet {name}]\n"));
         let mut rows: BTreeMap<u16, Vec<(usize, String)>> = BTreeMap::new();
         let mut put = |row: u16, col: u16, v: String| {
-            if total_cells < MAX_CELLS {
+            total_bytes += v.len();
+            if total_cells < MAX_CELLS && text_fits(total_bytes).is_ok() {
                 rows.entry(row).or_default().push((col as usize, v));
                 total_cells += 1;
             }
@@ -495,9 +499,11 @@ fn excel(ole: &mut Ole) -> Result<String, String> {
                 _ => {}
             }
         }
+        text_fits(total_bytes)?;
         for (_, mut cells) in rows {
             cells.sort_by_key(|c| c.0);
             super::office::push_row(&mut out, &mut cells);
+            text_fits(out.len())?;
         }
         out.push('\n');
     }
@@ -666,6 +672,7 @@ fn powerpoint(ole: &mut Ole) -> Result<String, String> {
     }
     // Notes pages name the slide they belong to in their NotesAtom.
     let mut notes_of: HashMap<u32, Vec<String>> = HashMap::new();
+    let mut notes_bytes = 0usize;
     for n in &notes {
         let Some(off) = persist.get(&n.persist) else { continue };
         let Some((_, _, _, b)) = rec(&d, *off, d.len()) else { continue };
@@ -678,6 +685,9 @@ fn powerpoint(ole: &mut Ole) -> Result<String, String> {
         let mut extra = Vec::new();
         collect_text(&d, b, &mut extra, 0);
         texts.extend(extra.into_iter().filter(|t| !n.texts.contains(t)));
+        // Several entries may name one page.
+        notes_bytes += texts.iter().map(String::len).sum::<usize>();
+        text_fits(notes_bytes)?;
         notes_of.entry(slide_id).or_default().extend(texts);
     }
     let mut out = String::new();
@@ -692,6 +702,7 @@ fn powerpoint(ole: &mut Ole) -> Result<String, String> {
                 texts.extend(extra.into_iter().filter(|t| !s.texts.contains(t)));
             }
         }
+        text_fits(out.len() + texts.iter().map(String::len).sum::<usize>())?;
         for t in &texts {
             out.push_str(t);
             out.push('\n');
@@ -703,6 +714,7 @@ fn powerpoint(ole: &mut Ole) -> Result<String, String> {
                 .filter(|l| !l.is_empty() && l.parse::<u32>().is_err())
                 .collect();
             if !lines.is_empty() {
+                text_fits(out.len() + lines.iter().map(|l| l.len()).sum::<usize>())?;
                 out.push_str("Notes: ");
                 out.push_str(&lines.join("\n"));
                 out.push('\n');

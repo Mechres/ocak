@@ -785,7 +785,7 @@ impl MtpDrafter {
             argmax_out: mk(1)?,
             xq,
             xsc,
-            step_meta: shared.ctx.alloc_buffer(8).map_err(map_e)?,
+            step_meta: shared.ctx.alloc_buffer(12).map_err(map_e)?,
             graph_draft: None,
             graph_draft_chain: None,
             stream,
@@ -1443,7 +1443,8 @@ impl MtpDrafter {
             if let Some(h) = h_main {
                 hp.h_in.upload(bytemuck::cast_slice(h)).map_err(map_e)?;
             }
-            let meta = [0u32, pos as u32];
+            // Token, position and the offset that the RoPE kernel adds to it.
+            let meta = [0u32, pos as u32, 0];
             hp.step_meta.upload(bytemuck::cast_slice(&meta)).map_err(map_e)?;
 
             let is_chain = h_main.is_none();

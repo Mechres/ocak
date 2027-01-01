@@ -17,7 +17,7 @@ pub const ROCBLAS_GEMM_ALGO_SOLUTION_INDEX: i32 = 1;
 type CreateHandleFn = unsafe extern "C" fn(*mut *mut c_void) -> i32;
 type DestroyHandleFn = unsafe extern "C" fn(*mut c_void) -> i32;
 type SetStreamFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
-type GetVersionStringFn = unsafe extern "C" fn(*mut std::ffi::c_char, i32) -> i32;
+type GetVersionStringFn = unsafe extern "C" fn(*mut std::ffi::c_char, usize) -> i32;
 type GemmExFn = unsafe extern "C" fn(
     *mut c_void,   // handle
     i32,           // transA
@@ -87,7 +87,7 @@ impl RocBlas {
 
     pub fn version_string(&self) -> String {
         let mut buf = [0 as std::ffi::c_char; 128];
-        let st = unsafe { (self.get_version_string)(buf.as_mut_ptr(), buf.len() as i32) };
+        let st = unsafe { (self.get_version_string)(buf.as_mut_ptr(), buf.len()) };
         if st != ROCBLAS_STATUS_SUCCESS {
             return String::new();
         }

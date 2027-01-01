@@ -44,7 +44,7 @@ unsafe fn dot_f32_avx2(w: &[u8], x: &[f32]) -> f32 {
     }
     let mut sum = hsum256_ps(a0);
     while i < n {
-        sum += *wp.add(i) * *xp.add(i);
+        sum += wp.add(i).read_unaligned() * *xp.add(i);
         i += 1;
     }
     sum
@@ -119,7 +119,7 @@ unsafe fn dot_bf16_avx2(w: &[u8], x: &[f32]) -> f32 {
 fn dot_f32(w: &[u8], x: &[f32]) -> f32 {
     #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        debug_assert!(w.len() >= x.len() * 4);
+        assert!(w.len() >= x.len() * 4);
         // SAFETY: feature-detected avx2+fma and `w` has `x.len() * 4` bytes.
         return unsafe { dot_f32_avx2(w, x) };
     }
@@ -144,7 +144,7 @@ fn dot_f32(w: &[u8], x: &[f32]) -> f32 {
 fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c") {
-        debug_assert!(w.len() >= x.len() * 2);
+        assert!(w.len() >= x.len() * 2);
         // SAFETY: feature-detected avx2+fma+f16c and `w` has `x.len() * 2` bytes.
         return unsafe { dot_f16_avx2(w, x) };
     }
@@ -169,7 +169,7 @@ fn dot_f16(w: &[u8], x: &[f32]) -> f32 {
 fn dot_bf16(w: &[u8], x: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        debug_assert!(w.len() >= x.len() * 2);
+        assert!(w.len() >= x.len() * 2);
         // SAFETY: feature-detected avx2+fma and `w` has `x.len() * 2` bytes.
         return unsafe { dot_bf16_avx2(w, x) };
     }
@@ -1380,6 +1380,27 @@ mod tests {
             let dt = t0.elapsed().as_secs_f64() / iters as f64;
             let gflops = (2.0 * k as f64 * m as f64) / dt / 1e9;
             println!("{name:4} ({m}x{k}): {:.3} ms ({gflops:.1} GFLOPS)", dt * 1e3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_dot_tests {
+    use super::*;
+
+    #[test]
+    fn unaligned_rows_and_short_rows() {
+        let x: Vec<f32> = (0..13).map(|i| i as f32 - 4.0).collect();
+        let want: f32 = x.iter().map(|v| v * v).sum();
+        let f32s: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f16s: Vec<u8> = x.iter().flat_map(|v| f16::from_f32(*v).to_le_bytes()).collect();
+        let bf16s: Vec<u8> = x.iter().flat_map(|v| bf16::from_f32(*v).to_le_bytes()).collect();
+        for (ty, row) in [(GgmlType::F32, f32s), (GgmlType::F16, f16s), (GgmlType::BF16, bf16s)] {
+            let moved: Vec<u8> = std::iter::once(0).chain(row.iter().copied()).collect();
+            assert_eq!(row_dot(ty, &row, &x), want);
+            assert_eq!(row_dot(ty, &moved[1..], &x), want);
+            let short = &row[..row.len() - 1];
+            assert!(std::panic::catch_unwind(|| row_dot(ty, short, &x)).is_err(), "{ty:?}");
         }
     }
 }

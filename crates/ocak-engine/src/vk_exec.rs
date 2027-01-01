@@ -19,7 +19,7 @@ mod lora;
 mod moe;
 
 use canvas::Canvas;
-use kv::{dequant_q8_words, quant_q8_words};
+use kv::{dequant_kv_row, quant_kv_row};
 use layers::pre_norm;
 #[cfg(test)]
 #[cfg(test)]
@@ -1346,19 +1346,17 @@ impl Executor for VkExec {
             .download(&self.kv[layer], off_words * 4, bytemuck::cast_slice_mut(&mut words))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         let hd = self.cfg.head_dim;
-        let nkv = self.cfg.n_head_kv;
         let per_plane = 16 * kv_dim;
-        let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
-            let (row, base, four) = if plane == 0 {
-                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
+            let (row, base, block_words) = if plane == 0 {
+                (rowk, 0, ocak_vk::kv_k_words())
             } else {
-                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+                (rowv, 16 * rowk, ocak_vk::kv_v_words())
             };
             for slot in 0..16 {
                 let src = &words[base + slot * row..base + (slot + 1) * row];
                 let dst = &mut out[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
-                dequant_q8_words(src, hd, nkv, four, dst);
+                dequant_kv_row(src, hd, nkv, block_words, dst);
             }
         }
         Ok(())
@@ -1374,19 +1372,17 @@ impl Executor for VkExec {
         let off_words = page as u64 * words_per_page as u64;
         let mut words = vec![0u32; words_per_page];
         let hd = self.cfg.head_dim;
-        let nkv = self.cfg.n_head_kv;
         let per_plane = 16 * kv_dim;
-        let mode = ocak_vk::kv_mode();
         for plane in 0..2 {
-            let (row, base, four) = if plane == 0 {
-                (rowk, 0, matches!(mode, ocak_vk::KvMode::Q4 | ocak_vk::KvMode::HQ4))
+            let (row, base, block_words) = if plane == 0 {
+                (rowk, 0, ocak_vk::kv_k_words())
             } else {
-                (rowv, 16 * rowk, mode != ocak_vk::KvMode::Q8)
+                (rowv, 16 * rowk, ocak_vk::kv_v_words())
             };
             for slot in 0..16 {
                 let src = &data[plane * per_plane + slot * kv_dim..plane * per_plane + (slot + 1) * kv_dim];
                 let dst = &mut words[base + slot * row..base + (slot + 1) * row];
-                quant_q8_words(src, hd, nkv, four, dst);
+                quant_kv_row(src, hd, nkv, block_words, dst);
             }
         }
         self.ctx

@@ -171,6 +171,15 @@ pub(super) fn upload_f32(ctx: &Arc<VkContext>, g: &GgufFile, name: &str) -> Resu
     Ok(buf)
 }
 
+/// Whether the input of `ti` is rotated, and whether the value heads of a DeltaNet layer are regrouped before it.
+fn rotation(ti: &TensorInfo, hdmd: Option<&PrismHadamardConfig>) -> (bool, bool) {
+    let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
+    (
+        hadamard,
+        hadamard && hdmd.is_some_and(|h| h.gdn_v_grouped) && ti.name.contains(".ssm_out."),
+    )
+}
+
 pub(super) fn upload_weight(
     ctx: &Arc<VkContext>,
     g: &GgufFile,
@@ -182,8 +191,7 @@ pub(super) fn upload_weight(
     let buf = ctx
         .create_device_buffer_from_slice(raw)
         .map_err(|e| EngineError::Backend(e.to_string()))?;
-    let hadamard = hdmd.is_some_and(|h| h.needs_forward(&ti.name));
-    let gdn_v_perm = hadamard && hdmd.is_some_and(|h| h.gdn_v_grouped && ti.name.contains(".ssm_out."));
+    let (hadamard, gdn_v_perm) = rotation(ti, hdmd);
     Ok(WeightBuf {
         buf: Arc::new(buf),
         ty,
@@ -267,13 +275,14 @@ fn upload_weight_p(
     let buf = ctx
         .create_gtt_buffer_from_slice(g.tensor_data(ti))
         .map_err(|e| EngineError::Backend(e.to_string()))?;
+    let (hadamard, gdn_v_perm) = rotation(ti, hdmd);
     Ok(WeightBuf {
         buf: Arc::new(buf),
         ty,
         k: ti.n_cols() as u32,
         m: ti.n_rows() as u32,
-        hadamard: hdmd.is_some_and(|h| h.needs_forward(&ti.name)),
-        gdn_v_perm: false,
+        hadamard,
+        gdn_v_perm,
     })
 }
 

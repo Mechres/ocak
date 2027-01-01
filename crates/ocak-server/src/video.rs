@@ -248,8 +248,11 @@ fn decode_file(bytes: &[u8], with_sound: bool) -> Result<Video, String> {
             "f32le",
         ];
         let (pcm, _) = ffmpeg(&file.0, format, &sound, |r| {
+            // A little more than allowed, to notice a longer track: one that starts late in the file comes with silence
+            // before it, hours of it if the file says so.
+            let most = ((MAX_SECONDS + 1) * 16000 + 1) * 4;
             let mut b = Vec::new();
-            r.read_to_end(&mut b).map(|_| b)
+            r.take(most as u64).read_to_end(&mut b).map(|_| b)
         })?;
         let pcm = pcm.map_err(|e| format!("could not read the sound of the video: {e}"))?;
         let pcm: Vec<f32> = pcm.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -397,6 +400,11 @@ mod tests {
         let loud = make(&[&[wide], &tone[..], &codec[..]].concat());
         assert_eq!(decode_file(&loud, true).unwrap().sound.map(|s| s.len().div_ceil(16000)), Some(4));
         assert!(decode_file(&loud, false).unwrap().sound.is_none());
+
+        // Two seconds of sound that start after 11 hours: 2.5 GB with the silence before them, of which little is read.
+        let late = ["-itsoffset", "40000", "-f", "lavfi", "-i", "sine=f=440:d=2", "-c:a", "pcm_s16le"];
+        let late = make(&[&["testsrc=s=160x120:r=5:d=2"], &late[..], &codec[..]].concat());
+        assert!(decode_file(&late, true).err().unwrap().contains("limited to 300 s"));
 
         let long = make(&[&["color=s=32x32:r=1:d=302"], &codec[..]].concat());
         assert!(decode_file(&long, true).err().unwrap().contains("limited to 300 s"));

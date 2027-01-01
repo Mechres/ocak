@@ -327,3 +327,98 @@ fn documents_pdf_loops_keep_their_text() {
         assert_eq!(text.matches(w).count(), 1, "{w} in {text:?}");
     }
 }
+
+/// A zip archive with deflated entries.
+fn zip(files: &[(&str, String)]) -> Vec<u8> {
+    let (mut z, mut dir) = (Vec::new(), Vec::new());
+    for (name, text) in files {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(text.as_bytes()).unwrap();
+        let data = e.finish().unwrap();
+        let mut meta = vec![20, 0, 0, 0, 8, 0];
+        meta.extend_from_slice(&[0; 8]); // time, date, crc
+        meta.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        meta.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        meta.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        meta.extend_from_slice(&[0; 2]);
+        let at = z.len() as u32;
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&meta);
+        z.extend_from_slice(name.as_bytes());
+        z.extend_from_slice(&data);
+        dir.extend_from_slice(b"PK\x01\x02\x14\x00");
+        dir.extend_from_slice(&meta);
+        dir.extend_from_slice(&[0; 10]);
+        dir.extend_from_slice(&at.to_le_bytes());
+        dir.extend_from_slice(name.as_bytes());
+    }
+    let (at, n) = (z.len() as u32, files.len() as u16);
+    z.extend_from_slice(&dir);
+    z.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    z.extend_from_slice(&n.to_le_bytes());
+    z.extend_from_slice(&n.to_le_bytes());
+    z.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    z.extend_from_slice(&at.to_le_bytes());
+    z.extend_from_slice(&[0, 0]);
+    z
+}
+
+fn workbook(text: &str, rows: &str) -> Vec<u8> {
+    zip(&[
+        (
+            "xl/workbook.xml",
+            r#"<workbook><sheets><sheet name="S" r:id="r1"/></sheets></workbook>"#.into(),
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships><Relationship Id="r1" Target="s.xml"/></Relationships>"#.into(),
+        ),
+        ("xl/sharedStrings.xml", format!("<sst><si><t>{text}</t></si></sst>")),
+        ("xl/s.xml", format!("<worksheet><sheetData>{rows}</sheetData></worksheet>")),
+    ])
+}
+
+fn ods(rows: &str) -> Vec<u8> {
+    zip(&[
+        ("mimetype", "application/vnd.oasis.opendocument.spreadsheet".into()),
+        (
+            "content.xml",
+            format!(r#"<office><table:table table:name="S">{rows}</table:table></office>"#),
+        ),
+    ])
+}
+
+/// Small spreadsheets whose text is many times their size end early, whether it is in one row or in many.
+#[test]
+fn documents_repeated_cells_have_a_limit() {
+    let cell = r#"<c t="s"><v>0</v></c>"#;
+    let t = extract("a.xlsx", &workbook("word", &format!("<row>{}</row>", cell.repeat(3)))).unwrap();
+    assert!(t.contains("[sheet S]\nword\tword\tword\n"), "{t}");
+    let long = "x".repeat(1 << 20);
+    for rows in [
+        format!("<row>{}</row>", cell.repeat(5000)),
+        format!("<row>{cell}</row>").repeat(5000),
+    ] {
+        let e = extract("a.xlsx", &workbook(&long, &rows)).unwrap_err();
+        assert!(e.contains("characters of text"), "{e}");
+    }
+
+    let row = |rows: usize, cols: usize, text: &str| {
+        format!(
+            r#"<table:table-row table:number-rows-repeated="{rows}"><table:table-cell table:number-columns-repeated="{cols}"><text:p>{text}</text:p></table:table-cell></table:table-row>"#
+        )
+    };
+    assert!(extract("a.ods", &ods(&row(2, 2, "hi")))
+        .unwrap()
+        .contains("[sheet S]\nhi\thi\nhi\thi\n"));
+    let e = extract("a.ods", &ods(&row(1000, 1000, &long))).unwrap_err();
+    assert!(e.contains("characters of text"), "{e}");
+    // Column counts that add up to more than a `usize`.
+    let huge = format!(r#"<table:table-cell table:number-columns-repeated="{}"/>"#, usize::MAX).repeat(3);
+    let t = extract(
+        "a.ods",
+        &ods(&format!("<table:table-row>{huge}</table:table-row>{}", row(1, 1, "end"))),
+    )
+    .unwrap();
+    assert!(t.contains("end"), "{t}");
+}

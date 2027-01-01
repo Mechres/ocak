@@ -25,6 +25,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Largest document accepted (encoded size), and the most characters one document may add to a prompt.
 const MAX_DOC_BYTES: usize = 32 << 20;
 const MAX_DOC_CHARS: usize = 2_000_000;
+/// Bytes of text an extractor may collect before the clean-up that `MAX_DOC_CHARS` is checked after. A small file can name
+/// one long text many times.
+const MAX_RAW_TEXT: usize = 32 << 20;
+/// Documents in one request.
+const MAX_DOCS: usize = 16;
+
+fn text_fits(bytes: usize) -> Result<(), String> {
+    if bytes > MAX_RAW_TEXT {
+        return Err(format!("more than {MAX_DOC_CHARS} characters of text"));
+    }
+    Ok(())
+}
 
 pub(crate) fn is_document_part(p: &Value) -> bool {
     matches!(p.get("type").and_then(|t| t.as_str()), Some("file" | "input_file" | "document"))
@@ -388,6 +400,9 @@ pub(crate) fn expand_documents(messages: &mut [Value], scan_pages: usize) -> Res
         let mut out = Vec::with_capacity(parts.len());
         for mut p in std::mem::take(parts) {
             if is_document_part(&p) {
+                if *n >= MAX_DOCS {
+                    return Err(format!("at most {MAX_DOCS} documents per request"));
+                }
                 let anthropic = p.get("type").and_then(|t| t.as_str()) == Some("document");
                 let (name, bytes) = part_bytes(&p)?;
                 match &*extract_cached(&name, &bytes, scan_pages.max(1))? {
@@ -410,9 +425,6 @@ pub(crate) fn expand_documents(messages: &mut [Value], scan_pages: usize) -> Res
     for m in messages.iter_mut() {
         if let Some(c) = m.get_mut("content") {
             walk(c, &mut n, &mut budget, scan_pages)?;
-        }
-        if n > 16 {
-            return Err("at most 16 documents per request".into());
         }
     }
     Ok(n)
@@ -544,6 +556,19 @@ mod tests {
         let part = || file_part("c.pdf", &scan);
         let mut three = vec![json!({ "role": "user", "content": [part(), part(), part()] })];
         assert!(expand_documents(&mut three, 4).unwrap_err().contains("no room"));
+    }
+
+    #[test]
+    fn a_request_has_at_most_sixteen_documents() {
+        let parts = |n: usize| {
+            let p = json!({"type": "file", "file": {"filename": "n.txt", "file_data": "data:text/plain;base64,aGk="}});
+            vec![json!({ "role": "user", "content": vec![p; n] })]
+        };
+        assert_eq!(expand_documents(&mut parts(16), 0).unwrap(), 16);
+        // The seventeenth is not even read.
+        let mut many = parts(17);
+        many[0]["content"][16]["file"]["file_data"] = json!("not a document");
+        assert!(expand_documents(&mut many, 0).unwrap_err().contains("at most 16 documents"));
     }
 
     #[test]

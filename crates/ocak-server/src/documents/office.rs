@@ -1,10 +1,13 @@
 //! Zip-based documents: Office Open XML (DOCX, XLSX, PPTX), OpenDocument (ODT, ODS, ODP) and EPUB.
 use super::html;
+use super::text_fits;
 use super::xml::{attr, events, unescape, Ev};
 use super::zip::{resolve, Zip};
 
 /// Empty cells filled in before a far-right cell (`A1` then `XFD1` would be 16 000 tabs otherwise).
 const MAX_GAP: usize = 64;
+/// Columns of the largest spreadsheets.
+const MAX_COLUMNS: usize = 1 << 14;
 
 fn need(z: &Zip, name: &str) -> Result<String, String> {
     z.text(name)?.ok_or_else(|| format!("missing {name}"))
@@ -153,10 +156,15 @@ pub(crate) fn xlsx(z: &Zip) -> Result<String, String> {
         let Some(sx) = z.text(path)? else { continue };
         out.push_str(&format!("[sheet {name}]\n"));
         let mut cells: Vec<(usize, String)> = Vec::new();
+        let mut row_bytes = 0usize;
         let (mut ty, mut col, mut val, mut in_v, mut in_is) = (String::new(), 0usize, String::new(), false, false);
         for e in events(&sx) {
             match e {
-                Ev::End("row") => push_row(&mut out, &mut cells),
+                Ev::End("row") => {
+                    push_row(&mut out, &mut cells);
+                    row_bytes = 0;
+                    text_fits(out.len())?;
+                }
                 Ev::Start { name: "c", attrs, empty } => {
                     ty = attr(attrs, "t").unwrap_or_default();
                     col = attr(attrs, "r")
@@ -170,16 +178,14 @@ pub(crate) fn xlsx(z: &Zip) -> Result<String, String> {
                 }
                 Ev::End("c") => {
                     let v = match ty.as_str() {
-                        "s" => val
-                            .trim()
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|i| shared.get(i).cloned())
-                            .unwrap_or_default(),
-                        "b" => (if val.trim() == "1" { "TRUE" } else { "FALSE" }).to_string(),
-                        _ => val.clone(),
+                        "s" => val.trim().parse::<usize>().ok().and_then(|i| shared.get(i)).map_or("", |s| s),
+                        "b" if val.trim() == "1" => "TRUE",
+                        "b" => "FALSE",
+                        _ => &val,
                     };
-                    cells.push((col, v));
+                    row_bytes += v.len();
+                    text_fits(out.len() + row_bytes)?;
+                    cells.push((col, v.to_string()));
                 }
                 Ev::Start {
                     name: "v", empty: false, ..
@@ -253,6 +259,7 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
     let (mut col, mut row_rep, mut slide) = (0usize, 1usize, 0usize);
     let mut notes_at: Option<usize> = None;
     let mut row_start = 0usize;
+    let mut row_bytes = 0usize;
     for e in events(&x) {
         match e {
             Ev::Start {
@@ -300,8 +307,10 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
                 if sheet {
                     let line_start = out.len();
                     push_row(&mut out, &mut cells);
+                    row_bytes = 0;
                     // A repeated row with content is written out again (empty repeats were dropped by push_row).
                     let line = out[line_start..].to_string();
+                    text_fits(out.len() + line.len() * row_rep.min(100))?;
                     for _ in 1..row_rep.min(100) {
                         if !line.is_empty() {
                             out.push_str(&line);
@@ -321,10 +330,11 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
             } => {
                 cell_rep = attr(attrs, "table:number-columns-repeated")
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(1);
+                    .unwrap_or(1)
+                    .min(MAX_COLUMNS);
                 cell.clear();
                 if empty {
-                    col += cell_rep;
+                    col = (col + cell_rep).min(MAX_COLUMNS);
                 } else {
                     in_cell += 1;
                 }
@@ -334,6 +344,8 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
                 let v = cell.trim().to_string();
                 if sheet {
                     if !v.is_empty() {
+                        row_bytes += v.len() * cell_rep.min(MAX_GAP);
+                        text_fits(out.len() + row_bytes)?;
                         for k in 0..cell_rep.min(MAX_GAP) {
                             cells.push((col + k, v.clone()));
                         }
@@ -342,7 +354,7 @@ pub(crate) fn odf(z: &Zip, kind: &str) -> Result<String, String> {
                     out.push_str(&v);
                     out.push('\t');
                 }
-                col += cell_rep;
+                col = (col + cell_rep).min(MAX_COLUMNS);
             }
             Ev::End("text:p" | "text:h") => {
                 if in_cell > 0 {

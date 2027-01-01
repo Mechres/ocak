@@ -482,7 +482,7 @@ impl Sampler {
     /// Draw from candidates sorted by descending logit, applying temperature, min_p and top_p.
     fn sample_sorted(&mut self, cand: &[(u32, f32)], p: &SamplerParams) -> u32 {
         let mx = cand[0].1;
-        let inv_t = 1.0 / p.temperature;
+        let inv_t = 1.0 / p.temperature.max(1e-6);
         let mut probs = std::mem::take(&mut self.w_buf);
         probs.clear();
         probs.extend(cand.iter().map(|c| ((c.1 - mx) * inv_t).exp()));
@@ -1134,5 +1134,20 @@ mod speed {
                 eprintln!("{name} top_k={k} top_p={p}: {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / 20.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tiny_temperature_tests {
+    use super::*;
+
+    #[test]
+    fn a_tiny_temperature_takes_the_best_token() {
+        let p = SamplerParams {
+            temperature: 1e-39,
+            ..Default::default()
+        };
+        let best = Sampler::new(p.clone()).sample_sorted(&[(7, 3.0), (8, 2.0), (9, 1.0)], &p);
+        assert_eq!(best, 7);
     }
 }
