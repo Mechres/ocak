@@ -4207,6 +4207,7 @@ impl Qwen4HipExec {
             let slots = (nh as usize) * (n_splits as usize) * (hd as usize + 2);
             let tile = (self.attn_split.size() / (slots * 4)).clamp(1, SPARSE_ATTN_SPLIT_TILE) as u32;
             let old_attn = std::env::var_os("OCAK_QWEN4_SPARSE_ATTN_OLD").is_some();
+            let gqa8_attn = !std::env::var("OCAK_QWEN4_SPARSE_ATTN_GQA8").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
             let mut t0 = 0u32;
             while t0 < n_tokens {
                 let nt = tile.min(n_tokens - t0);
@@ -4235,29 +4236,54 @@ impl Qwen4HipExec {
                     )
                     .map_err(be)?;
                 } else {
-                    moe.qwen4_attn_sparse_split_gqa4(
-                        &self.stream,
-                        &self.attn_q,
-                        &ad.kvk,
-                        &ad.kvv,
-                        &self.attn_o,
-                        ids,
-                        cnt,
-                        pos_buf,
-                        nh,
-                        nkv,
-                        hd,
-                        pos0,
-                        nt,
-                        self.kpool as u32,
-                        top_pool,
-                        scale,
-                        ad.q8,
-                        &self.attn_split,
-                        n_splits,
-                        t0,
-                    )
-                    .map_err(be)?;
+                    let attn = if gqa8_attn {
+                        moe.qwen4_attn_sparse_split_gqa8(
+                            &self.stream,
+                            &self.attn_q,
+                            &ad.kvk,
+                            &ad.kvv,
+                            &self.attn_o,
+                            ids,
+                            cnt,
+                            pos_buf,
+                            nh,
+                            nkv,
+                            hd,
+                            pos0,
+                            nt,
+                            self.kpool as u32,
+                            top_pool,
+                            scale,
+                            ad.q8,
+                            &self.attn_split,
+                            n_splits,
+                            t0,
+                        )
+                    } else {
+                        moe.qwen4_attn_sparse_split_gqa4(
+                            &self.stream,
+                            &self.attn_q,
+                            &ad.kvk,
+                            &ad.kvv,
+                            &self.attn_o,
+                            ids,
+                            cnt,
+                            pos_buf,
+                            nh,
+                            nkv,
+                            hd,
+                            pos0,
+                            nt,
+                            self.kpool as u32,
+                            top_pool,
+                            scale,
+                            ad.q8,
+                            &self.attn_split,
+                            n_splits,
+                            t0,
+                        )
+                    };
+                    attn.map_err(be)?;
                 }
                 let o_tile = self
                     .attn_o

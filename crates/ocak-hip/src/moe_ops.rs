@@ -2373,6 +2373,133 @@ void NAME( \
     } \
 }
 
+// 64-column tile variant of DEFINE_QMMG_MIN_X2 (4 columns per thread, as the Vulkan grouped
+// Q4_K tile): one weight tile feeds twice as many columns, halving weight loads, unpack and
+// shared stores per output. Per-output summation order is identical to DEFINE_QMMG_MIN_X2.
+#define DEFINE_QMMG_MIN_X2_W64(NAME, UNPACK) \
+extern "C" __global__ __launch_bounds__(256, 2) \
+void NAME( \
+    const u8* __restrict__ w, const u32* __restrict__ xq, const f32x4* __restrict__ xsc, \
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ list, \
+    u32 y_off, u32 k, u32 m, u32 row_bytes, u32 x_div, u64 slice_bytes, \
+    u32 n_groups, u32 cols, u32 use_list, u32 cap, u32 skip_dead \
+) { \
+    __shared__ __align__(16) u32 ws[2][8 * 68]; \
+    __shared__ u32 xs[2][64 * 9]; \
+    __shared__ float wsd[2][64]; \
+    __shared__ float wsm[2][64]; \
+    __shared__ float xsd[2][64]; \
+    __shared__ float xsm[2][64]; \
+    u32 g = blockIdx.y; \
+    u32 cnt = (use_list != 0u) ? list[g] : cols; \
+    if (cnt == 0u) return; \
+    u32 lid = threadIdx.x; \
+    u32 row0 = blockIdx.x * 64u; \
+    u32 ld_row = lid >> 2; u32 ld_part = lid & 3u; \
+    const u8* wg = w + (u64)g * slice_bytes; \
+    const u8* wr = wg + (u64)min(row0 + ld_row, m - 1u) * row_bytes; \
+    u32 x_col = lid >> 3; u32 x_col_b = x_col + 32u; u32 x_word = lid & 7u; \
+    u32 kblocks = k >> 5; \
+    u32 tx = lid & 15u; u32 ty = lid >> 4; \
+    for (u32 col0 = blockIdx.z * 64u; col0 < cnt; col0 += gridDim.z * 64u) { \
+        u32 ncol = min(cnt - col0, 64u); \
+        u32 c_clamped_a = min(col0 + x_col, cnt - 1u); \
+        u32 c_clamped_b = min(col0 + x_col_b, cnt - 1u); \
+        u32 entry_a = (use_list != 0u) ? list[n_groups + g * cap + c_clamped_a] : (c_clamped_a * n_groups + g); \
+        u32 entry_b = (use_list != 0u) ? list[n_groups + g * cap + c_clamped_b] : (c_clamped_b * n_groups + g); \
+        u32 xblk0_a = (entry_a / x_div) * kblocks; \
+        u32 xblk0_b = (entry_b / x_div) * kblocks; \
+        bool active = (skip_dead == 0u) || ((ty * 4u) < ncol); \
+        float acc[4][4]; \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 4u; j++) for (u32 i = 0u; i < 4u; i++) acc[j][i] = 0.0f; \
+        u32 qa0, qa1, qb0, qb1; float pda, pma, pdb, pmb; \
+        u32 xwa0 = 0u, xwa1 = 0u, xwb0 = 0u, xwb1 = 0u; \
+        float xda0 = 0.0f, xsa0 = 0.0f, xda1 = 0.0f, xsa1 = 0.0f; \
+        float xdb0 = 0.0f, xsb0 = 0.0f, xdb1 = 0.0f, xsb1 = 0.0f; \
+        UNPACK(wr, tbl, ld_part * 8u, qa0, qa1, pda, pma); \
+        UNPACK(wr, tbl, 32u + ld_part * 8u, qb0, qb1, pdb, pmb); \
+        xwa0 = xq[xblk0_a * 8u + x_word]; xwa1 = xq[xblk0_b * 8u + x_word]; \
+        xwb0 = xq[(xblk0_a + 1u) * 8u + x_word]; xwb1 = xq[(xblk0_b + 1u) * 8u + x_word]; \
+        if (x_word == 0u) { \
+            f32x4 sc = xsc[xblk0_a]; xda0 = sc.x; xsa0 = -(sc.y + sc.z); \
+            sc = xsc[xblk0_b]; xda1 = sc.x; xsa1 = -(sc.y + sc.z); \
+            sc = xsc[xblk0_a + 1u]; xdb0 = sc.x; xsb0 = -(sc.y + sc.z); \
+            sc = xsc[xblk0_b + 1u]; xdb1 = sc.x; xsb1 = -(sc.y + sc.z); \
+        } \
+        for (u32 kb = 0u; kb < kblocks; kb += 2u) { \
+            ws[0][(ld_part * 2u) * 68u + ld_row] = qa0; \
+            ws[0][(ld_part * 2u + 1u) * 68u + ld_row] = qa1; \
+            ws[1][(ld_part * 2u) * 68u + ld_row] = qb0; \
+            ws[1][(ld_part * 2u + 1u) * 68u + ld_row] = qb1; \
+            if (ld_part == 0u) { wsd[0][ld_row] = pda; wsm[0][ld_row] = pma; wsd[1][ld_row] = pdb; wsm[1][ld_row] = pmb; } \
+            xs[0][x_col * 9u + x_word] = xwa0; xs[0][x_col_b * 9u + x_word] = xwa1; \
+            xs[1][x_col * 9u + x_word] = xwb0; xs[1][x_col_b * 9u + x_word] = xwb1; \
+            if (x_word == 0u) { \
+                xsd[0][x_col] = xda0; xsm[0][x_col] = xsa0; xsd[0][x_col_b] = xda1; xsm[0][x_col_b] = xsa1; \
+                xsd[1][x_col] = xdb0; xsm[1][x_col] = xsb0; xsd[1][x_col_b] = xdb1; xsm[1][x_col_b] = xsb1; \
+            } \
+            if (kb + 2u < kblocks) { \
+                UNPACK(wr, tbl, ((kb + 2u) << 5) + ld_part * 8u, qa0, qa1, pda, pma); \
+                UNPACK(wr, tbl, ((kb + 3u) << 5) + ld_part * 8u, qb0, qb1, pdb, pmb); \
+                xwa0 = xq[(xblk0_a + kb + 2u) * 8u + x_word]; xwa1 = xq[(xblk0_b + kb + 2u) * 8u + x_word]; \
+                xwb0 = xq[(xblk0_a + kb + 3u) * 8u + x_word]; xwb1 = xq[(xblk0_b + kb + 3u) * 8u + x_word]; \
+                if (x_word == 0u) { \
+                    f32x4 sc = xsc[xblk0_a + kb + 2u]; xda0 = sc.x; xsa0 = -(sc.y + sc.z); \
+                    sc = xsc[xblk0_b + kb + 2u]; xda1 = sc.x; xsa1 = -(sc.y + sc.z); \
+                    sc = xsc[xblk0_a + kb + 3u]; xdb0 = sc.x; xsb0 = -(sc.y + sc.z); \
+                    sc = xsc[xblk0_b + kb + 3u]; xdb1 = sc.x; xsb1 = -(sc.y + sc.z); \
+                } \
+            } \
+            lds_barrier(); \
+            if (active) { \
+                _Pragma("unroll") \
+                for (u32 h_ = 0u; h_ < 2u; h_++) { \
+                    i32 s[4][4]; \
+                    _Pragma("unroll") \
+                    for (u32 j = 0u; j < 4u; j++) for (u32 i = 0u; i < 4u; i++) s[j][i] = 0; \
+                    _Pragma("unroll") \
+                    for (u32 w_ = 0u; w_ < 8u; w_++) { \
+                        u32x4 t_ = *(const u32x4*)&ws[h_][w_ * 68u + tx * 4u]; \
+                        u32 x0_ = xs[h_][(ty * 4u) * 9u + w_]; \
+                        u32 x1_ = xs[h_][(ty * 4u + 1u) * 9u + w_]; \
+                        u32 x2_ = xs[h_][(ty * 4u + 2u) * 9u + w_]; \
+                        u32 x3_ = xs[h_][(ty * 4u + 3u) * 9u + w_]; \
+                        s[0][0] = sdot4(t_.x, x0_, s[0][0]); s[0][1] = sdot4(t_.y, x0_, s[0][1]); \
+                        s[0][2] = sdot4(t_.z, x0_, s[0][2]); s[0][3] = sdot4(t_.w, x0_, s[0][3]); \
+                        s[1][0] = sdot4(t_.x, x1_, s[1][0]); s[1][1] = sdot4(t_.y, x1_, s[1][1]); \
+                        s[1][2] = sdot4(t_.z, x1_, s[1][2]); s[1][3] = sdot4(t_.w, x1_, s[1][3]); \
+                        s[2][0] = sdot4(t_.x, x2_, s[2][0]); s[2][1] = sdot4(t_.y, x2_, s[2][1]); \
+                        s[2][2] = sdot4(t_.z, x2_, s[2][2]); s[2][3] = sdot4(t_.w, x2_, s[2][3]); \
+                        s[3][0] = sdot4(t_.x, x3_, s[3][0]); s[3][1] = sdot4(t_.y, x3_, s[3][1]); \
+                        s[3][2] = sdot4(t_.z, x3_, s[3][2]); s[3][3] = sdot4(t_.w, x3_, s[3][3]); \
+                    } \
+                    _Pragma("unroll") \
+                    for (u32 j = 0u; j < 4u; j++) { \
+                        float dx = xsd[h_][ty * 4u + j], sx = xsm[h_][ty * 4u + j]; \
+                        _Pragma("unroll") \
+                        for (u32 i = 0u; i < 4u; i++) { \
+                            acc[j][i] = __fmaf_rn(wsd[h_][tx * 4u + i] * dx, (float)s[j][i], __fmaf_rn(wsm[h_][tx * 4u + i], sx, acc[j][i])); \
+                        } \
+                    } \
+                } \
+            } \
+            lds_barrier(); \
+        } \
+        _Pragma("unroll") \
+        for (u32 j = 0u; j < 4u; j++) { \
+            u32 c = col0 + ty * 4u + j; \
+            if (c < cnt) { \
+                u32 entry = (use_list != 0u) ? list[n_groups + g * cap + c] : (c * n_groups + g); \
+                _Pragma("unroll") \
+                for (u32 i = 0u; i < 4u; i++) { \
+                    u32 r = row0 + tx * 4u + i; \
+                    if (r < m) y[(u64)y_off + (u64)entry * m + r] = acc[j][i]; \
+                } \
+            } \
+        } \
+    } \
+}
 DEFINE_QMMG_S16(qmmg_nvfp4, dqi8_moe_nvfp4)
 DEFINE_QMMG_S16X2(qmmg_nvfp4_x2, dqi8_moe_nvfp4)
 DEFINE_QMMG_NOMIN(qmmg_iq3_xxs, dqi8_moe_iq3_xxs)
@@ -2386,6 +2513,7 @@ DEFINE_QMMG_MIN(qmmg_q4_k, dqi8_moe_q4_k)
 DEFINE_QMMG_MIN(qmmg_q5_k, dqi8_moe_q5_k)
 DEFINE_QMMG_NOMIN_X2(qmmg_iq4_xs_x2, dqi8_moe_iq4_xs)
 DEFINE_QMMG_MIN_X2(qmmg_q4_k_x2, dqi8_moe_q4_k)
+DEFINE_QMMG_MIN_X2_W64(qmmg_q4_k_w64, dqi8_moe_q4_k)
 DEFINE_QMMG_NOMIN_X2(qmmg_iq3_s_x2, dqi8_moe_iq3_s)
 DEFINE_QMMG_NOMIN_X2(qmmg_iq3_xxs_x2, dqi8_moe_iq3_xxs)
 
@@ -2661,7 +2789,7 @@ void qmvid_q8_iq4_xs_b32(
     if (kblocks <= 16u && legacy_rows == 0u) {
         u32 half = tid >> 4;
         u32 slane = tid & 15u;
-        row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
+        row = (blockIdx.x * blockDim.y + threadIdx.y) * 2u + half;
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
@@ -2684,7 +2812,7 @@ void qmvid_q8_iq4_xs_b32(
         }
         if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
     } else {
-        row = blockIdx.x * 16u + threadIdx.y;
+        row = blockIdx.x * blockDim.y + threadIdx.y;
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
@@ -3155,6 +3283,44 @@ void qmvid_q8_q4_k_b32(
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 32);
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
+// Q4_K k=512 indexed matvec with 16-lane subwarps (2 rows per warp): the full-warp kernel
+// leaves lanes 16..31 idle at kblocks=16. Same per-lane block order and shuffle tree.
+extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_q4_k_sw16(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 sub = tid >> 4;
+    u32 slane = tid & 15u;
+    u32 row = (blockIdx.x * 4u + threadIdx.y) * 2u + sub;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
+        for (u32 blk = slane; blk < kblocks; blk += 16u) {
+            u32 q[8]; float d, mn;
+            dqi32_moe_q4_k(w32, rb, blk, q, d, mn);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            f32x4 xs = xsc[xb0 + blk];
+            acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+            acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+    if (slane == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
 __device__ __forceinline__ void dqi32_moe_q5_k(
@@ -5588,6 +5754,169 @@ void qwen4_attn_sparse_split_gqa4_f32(
         }
     }
 }
+
+// 8-heads-per-warp variant of the register-GQA sparse split kernel: one 32-thread warp owns
+// all 8 query heads of a KV group, so each K/V row is decoded once instead of once per warp.
+// Writes the same unnormalized per-(head, split) partial layout for the merge kernel.
+extern "C" __global__ __launch_bounds__(32)
+void qwen4_attn_sparse_split_gqa8_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ kvk,
+    const float* __restrict__ kvv,
+    float* __restrict__ scratch,
+    const u32* __restrict__ ids,
+    const u32* __restrict__ cnt,
+    const u32* __restrict__ pos_buf,
+    u32 n_heads,
+    u32 n_kv,
+    u32 hd,
+    u32 pos0,
+    u32 n_tokens,
+    u32 kpool,
+    u32 top,
+    float scale,
+    u32 kv_q8,
+    u32 token_off
+) {
+    u32 kvh = blockIdx.x;
+    u32 t = blockIdx.y;
+    u32 tg = t + token_off;
+    u32 split = blockIdx.z & 7u;
+    u32 gbase = (blockIdx.z >> 3u) * 8u;
+    u32 lane = threadIdx.x & 31u;
+    u32 base = (pos_buf ? pos_buf[1] : pos0) + tg;
+    u32 nb = cnt[tg];
+    u32 nsel = nb * kpool;
+    u32 n_tail = (base + 1u) % kpool;
+    u32 n_pos = nsel + n_tail;
+    u32 per = (n_pos + 7u) / 8u;
+    u32 lo = split * per;
+    u32 hi = min(n_pos, lo + per);
+    u32 group = n_heads / n_kv;
+    u32 grp_hi = min(gbase + 8u, group);
+    u32 head_lo = kvh * group + gbase;
+    u32 head_hi = kvh * group + grp_hi;
+    if (head_lo >= head_hi) return;
+    // Lane l owns dims 4*l..4*l+3 and (128 + 4*l)..+3.
+    float qv[8][2][4];
+    #pragma unroll
+    for (u32 g = 0u; g < 8u; g++) {
+        u32 h = head_lo + g;
+        bool live = h < head_hi;
+        const float* qp = q + ((u64)tg * n_heads + h) * hd;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) {
+                u32 d = 4u * w + k;
+                qv[g][j][k] = (live && d < hd) ? qp[d] * scale : 0.0f;
+            }
+        }
+    }
+    float acc[8][2][4];
+    float m[8], l[8];
+    #pragma unroll
+    for (u32 g = 0u; g < 8u; g++) {
+        m[g] = -3.402823466e38f;
+        l[g] = 0.0f;
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            #pragma unroll
+            for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = 0.0f;
+        }
+    }
+    u32 d0 = kvh * hd;
+    u64 row_words = (u64)(n_kv * hd / 32u);
+    for (u32 i = lo; i < hi; i++) {
+        u32 p = (i < nsel)
+            ? (ids[(u64)tg * top + i / kpool] * kpool + (i % kpool))
+            : (base + 1u - n_tail + (i - nsel));
+        u64 qbase = (u64)p * row_words * 9u;
+        const float* kp = kvk + ((u64)p * n_kv + kvh) * hd;
+        const float* vp = kvv + ((u64)p * n_kv + kvh) * hd;
+        float kval[2][4];
+        float vval[2][4];
+        #pragma unroll
+        for (u32 j = 0u; j < 2u; j++) {
+            u32 w = lane + j * 32u;
+            u32 d0w = 4u * w;
+            if (kv_q8 != 0u) {
+                if (d0w < hd) {
+                    u64 b = qbase + (u64)((d0 >> 5u) + (w >> 3u)) * 9u;
+                    u32 sub = w & 7u;
+                    u32 wk = ((const u32*)kvk)[b + sub];
+                    u32 wv = ((const u32*)kvv)[b + sub];
+                    float dk = __uint_as_float(((const u32*)kvk)[b + 8u]);
+                    float dv = __uint_as_float(((const u32*)kvv)[b + 8u]);
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        float fk = (float)(i32)(i8)((wk >> (8u * k)) & 0xFFu) * dk;
+                        float fv = (float)(i32)(i8)((wv >> (8u * k)) & 0xFFu) * dv;
+                        kval[j][k] = (d0w + k < hd) ? fk : 0.0f;
+                        vval[j][k] = (d0w + k < hd) ? fv : 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) {
+                        kval[j][k] = 0.0f;
+                        vval[j][k] = 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = d0w + k;
+                    kval[j][k] = (d < hd) ? kp[d] : 0.0f;
+                    vval[j][k] = (d < hd) ? vp[d] : 0.0f;
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 g = 0u; g < 8u; g++) {
+            if (head_lo + g < head_hi) {
+                float part = 0.0f;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) part = __fmaf_rn(qv[g][j][k], kval[j][k], part);
+                }
+                float s = wave32_sum_f32(part);
+                float m_new = fmaxf(m[g], s);
+                float alpha = __expf(m[g] - m_new);
+                float pe = __expf(s - m_new);
+                l[g] = l[g] * alpha + pe;
+                #pragma unroll
+                for (u32 j = 0u; j < 2u; j++) {
+                    #pragma unroll
+                    for (u32 k = 0u; k < 4u; k++) acc[g][j][k] = __fmaf_rn(acc[g][j][k], alpha, pe * vval[j][k]);
+                }
+                m[g] = m_new;
+            }
+        }
+    }
+    #pragma unroll
+    for (u32 g = 0u; g < 8u; g++) {
+        u32 h = head_lo + g;
+        if (h < head_hi) {
+            u64 stride = (u64)hd + 2u;
+            float* dst = scratch + (((u64)t * n_heads + h) * 8u + split) * stride;
+            #pragma unroll
+            for (u32 j = 0u; j < 2u; j++) {
+                u32 w = lane + j * 32u;
+                #pragma unroll
+                for (u32 k = 0u; k < 4u; k++) {
+                    u32 d = 4u * w + k;
+                    if (d < hd) dst[d] = acc[g][j][k];
+                }
+            }
+            if (lane == 0u) {
+                dst[hd] = m[g];
+                dst[hd + 1u] = l[g];
+            }
+        }
+    }
+}
 "#;
 
 /// Query tokens per wave in the MLA prefill kernel; must equal `#define MLA_QPW` in the kernel source.
@@ -5601,9 +5930,36 @@ pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 
 /// True when the double-buffered two-kblock grouped kernels are used (`OCAK_HIP_QMMG_X2=0`
 /// falls back to the single-kblock ones).
+/// Rows per workgroup (threadIdx.y extent) for `qmvid_q8_iq4_xs_b32`; `OCAK_HIP_QMVID_IQ4XS_ROWS`
+/// overrides (1..=16, default 4: VGPR 46 allows ~20 warps/CU, reached with 4-warp blocks).
+fn qmvid_iq4xs_rows() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_HIP_QMVID_IQ4XS_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (1..=16).contains(v))
+            .unwrap_or(4)
+    })
+}
+
+/// True when the k=512 Q4_K indexed matvec uses 16-lane subwarps (`OCAK_HIP_QMVID_Q4K_SW=0`
+/// restores the full-warp kernel).
+fn qmvid_q4k_sw16_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_HIP_QMVID_Q4K_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 fn qmmg_x2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMMG_X2").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
+/// True when the 64-column-tile Q4_K grouped kernel is used (`OCAK_HIP_QMMG_Q4K_W64=0` restores
+/// the 32-column `qmmg_q4_k_x2`).
+fn qmmg_q4k_w64_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_HIP_QMMG_Q4K_W64").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
 pub struct HipMoeOps {
@@ -5643,6 +5999,7 @@ pub struct HipMoeOps {
     qwen4_attn_sparse_f32: HipFunction,
     qwen4_attn_sparse_split_f32: HipFunction,
     qwen4_attn_sparse_split_gqa4_f32: HipFunction,
+    qwen4_attn_sparse_split_gqa8_f32: HipFunction,
     rms_norm_long_f32: HipFunction,
     qmv_id_any: HipFunction,
     qmv_id_nvfp4: HipFunction,
@@ -5676,6 +6033,7 @@ pub struct HipMoeOps {
     qmmg_q6_k: HipFunction,
     qmmg_q4_k: HipFunction,
     qmmg_q4_k_x2: HipFunction,
+    qmmg_q4_k_w64: HipFunction,
     qmmg_q5_k: HipFunction,
     qmvid_q8_nvfp4: HipFunction,
     qmvid_q8_nvfp4_b32: HipFunction,
@@ -5699,6 +6057,7 @@ pub struct HipMoeOps {
     qmvid_q8_q6_k_b32: HipFunction,
     qmvid_q8_q4_k: HipFunction,
     qmvid_q8_q4_k_b32: HipFunction,
+    qmvid_q8_q4_k_sw16: HipFunction,
     qmvid_q8_q5_k: HipFunction,
     qmvid_q8_q5_k_b32: HipFunction,
     hc_sinkhorn_f32: HipFunction,
@@ -5762,6 +6121,7 @@ impl HipMoeOps {
             qwen4_attn_sparse_f32: module.function("qwen4_attn_sparse_f32")?,
             qwen4_attn_sparse_split_f32: module.function("qwen4_attn_sparse_split_f32")?,
             qwen4_attn_sparse_split_gqa4_f32: module.function("qwen4_attn_sparse_split_gqa4_f32")?,
+            qwen4_attn_sparse_split_gqa8_f32: module.function("qwen4_attn_sparse_split_gqa8_f32")?,
             rms_norm_long_f32: module.function("rms_norm_long_f32")?,
             qmv_id_any: module.function("qmv_id_any")?,
             qmv_id_nvfp4: module.function("qmv_id_nvfp4")?,
@@ -5795,6 +6155,7 @@ impl HipMoeOps {
             qmmg_q6_k: module.function("qmmg_q6_k")?,
             qmmg_q4_k: module.function("qmmg_q4_k")?,
             qmmg_q4_k_x2: module.function("qmmg_q4_k_x2")?,
+            qmmg_q4_k_w64: module.function("qmmg_q4_k_w64")?,
             qmmg_q5_k: module.function("qmmg_q5_k")?,
             qmvid_q8_nvfp4: module.function("qmvid_q8_nvfp4")?,
             qmvid_q8_nvfp4_b32: module.function("qmvid_q8_nvfp4_b32")?,
@@ -5818,6 +6179,7 @@ impl HipMoeOps {
             qmvid_q8_q6_k_b32: module.function("qmvid_q8_q6_k_b32")?,
             qmvid_q8_q4_k: module.function("qmvid_q8_q4_k")?,
             qmvid_q8_q4_k_b32: module.function("qmvid_q8_q4_k_b32")?,
+            qmvid_q8_q4_k_sw16: module.function("qmvid_q8_q4_k_sw16")?,
             qmvid_q8_q5_k: module.function("qmvid_q8_q5_k")?,
             qmvid_q8_q5_k_b32: module.function("qmvid_q8_q5_k_b32")?,
             hc_sinkhorn_f32: module.function("hc_sinkhorn_f32")?,
@@ -7321,6 +7683,99 @@ impl HipMoeOps {
         }
     }
 
+    /// 8-heads-per-warp sparse split attention (32-thread blocks). Same scratch layout and
+    /// per-split semantics as `qwen4_attn_sparse_split_gqa4`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qwen4_attn_sparse_split_gqa8(
+        &self,
+        stream: &HipStream,
+        q: &HipBuffer,
+        kvk: &HipBuffer,
+        kvv: &HipBuffer,
+        _o: &HipBuffer,
+        ids: &HipBuffer,
+        cnt: &HipBuffer,
+        pos_buf: Option<&HipBuffer>,
+        n_heads: u32,
+        n_kv: u32,
+        head_dim: u32,
+        pos0: u32,
+        n_tokens: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        kv_q8: bool,
+        scratch: &HipBuffer,
+        n_splits: u32,
+        token_off: u32,
+    ) -> Result<(), HipError> {
+        if n_splits != Self::QWEN4_SPARSE_SPLITS {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa8 only supports n_splits={} (got {n_splits})",
+                Self::QWEN4_SPARSE_SPLITS
+            )));
+        }
+        if n_heads == 0 || n_kv == 0 || !n_heads.is_multiple_of(n_kv) || head_dim == 0 || head_dim > 256 {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa8 invalid geometry heads={n_heads}/{n_kv} head_dim={head_dim} (1..=256)"
+            )));
+        }
+        if kpool == 0 || top == 0 {
+            return Err(HipError::InvalidArg("qwen4_attn_sparse_split_gqa8 invalid indexer geometry".into()));
+        }
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        let need = n_tokens as usize * n_heads as usize * n_splits as usize * (head_dim as usize + 2) * 4;
+        if scratch.size() < need {
+            return Err(HipError::InvalidArg(format!(
+                "qwen4_attn_sparse_split_gqa8 scratch {} bytes < required {need}",
+                scratch.size()
+            )));
+        }
+        let mut qp = q.as_device_ptr();
+        let mut kp = kvk.as_device_ptr();
+        let mut vp = kvv.as_device_ptr();
+        let mut sp = scratch.as_device_ptr();
+        let mut ip = ids.as_device_ptr();
+        let mut cp = cnt.as_device_ptr();
+        let mut pb = pos_buf.map_or(std::ptr::null_mut(), HipBuffer::as_device_ptr);
+        let mut nh = n_heads;
+        let mut nk = n_kv;
+        let mut hd = head_dim;
+        let mut p0 = pos0;
+        let mut nt = n_tokens;
+        let mut kr = kpool;
+        let mut tp = top;
+        let mut sc = scale;
+        let mut q8 = u32::from(kv_q8);
+        let mut toff = token_off;
+        let mut params: [*mut c_void; 17] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut pb as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nk as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut p0 as *mut _ as *mut c_void,
+            &mut nt as *mut _ as *mut c_void,
+            &mut kr as *mut _ as *mut c_void,
+            &mut tp as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut q8 as *mut _ as *mut c_void,
+            &mut toff as *mut _ as *mut c_void,
+        ];
+        let groups_per_kv = (n_heads / n_kv).div_ceil(8);
+        unsafe {
+            self.qwen4_attn_sparse_split_gqa8_f32
+                .launch(stream, (n_kv, n_tokens, groups_per_kv * n_splits), (32, 1, 1), 0, &mut params)
+        }
+    }
+
     /// Q8_0 decode matvec (1 row) for K = 256 or 512, using 8- or 16-lane subwarps to pack multiple
     /// rows per warp. Bit-identical to `HipKernels::qmv(Q8_0, batch=1)`. Returns Ok(false) when K is not
     /// one of the specialized sizes (the caller uses the generic kernel).
@@ -7822,6 +8277,7 @@ impl HipMoeOps {
     ) -> Result<bool, HipError> {
         // Double-buffered two-kblock variants (deeper GTT load prefetch); `OCAK_HIP_QMMG_X2=0` disables.
         let x2 = x2_override.unwrap_or_else(qmmg_x2_enabled) && (k / 32).is_multiple_of(2);
+        let wide64 = x2 && ty == HipWType::Q4K && qmmg_q4k_w64_enabled();
         let func = match ty {
             HipWType::NVFP4 if (k / 32).is_multiple_of(2) && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
             HipWType::NVFP4 => &self.qmmg_nvfp4,
@@ -7841,6 +8297,7 @@ impl HipMoeOps {
             HipWType::MXFP4 => &self.qmmg_mxfp4,
             HipWType::Q2_0 => &self.qmmg_q2_0,
             HipWType::Q6K => &self.qmmg_q6_k,
+            HipWType::Q4K if wide64 => &self.qmmg_q4_k_w64,
             HipWType::Q4K if x2 => &self.qmmg_q4_k_x2,
             HipWType::Q4K => &self.qmmg_q4_k,
             HipWType::Q5K => &self.qmmg_q5_k,
@@ -7891,11 +8348,12 @@ impl HipMoeOps {
                 ty,
                 HipWType::IQ4XS | HipWType::Q4K | HipWType::IQ3S | HipWType::IQ3XXS | HipWType::IQ2XXS
             );
+        let col_tile = if wide64 { 64 } else { 32 };
         let gz = if loop_cols {
             let tiles = (32768u32 / (m.div_ceil(64) * n_groups).max(1)).max(1);
-            cols.div_ceil(32).min(tiles).max(1)
+            cols.div_ceil(col_tile).min(tiles).max(1)
         } else {
-            cols.div_ceil(32)
+            cols.div_ceil(col_tile)
         };
         unsafe { func.launch(stream, (m.div_ceil(64), n_groups, gz), (256, 1, 1), 0, &mut params) }?;
         Ok(true)
@@ -8110,7 +8568,12 @@ impl HipMoeOps {
         }
         if ty == HipWType::IQ4XS && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
             // 32-weight block decoder with the codebook in registers; row-packed at k <= 512.
-            let grid_x = if k <= 512 && !legacy_rows { m.div_ceil(32) } else { m.div_ceil(16) };
+            let br = qmvid_iq4xs_rows();
+            let grid_x = if k <= 512 && !legacy_rows {
+                m.div_ceil(2 * br)
+            } else {
+                m.div_ceil(br)
+            };
             let mut legacy = u32::from(legacy_rows);
             let mut params: [*mut c_void; 14] = [
                 &mut wp as *mut _ as *mut c_void,
@@ -8130,7 +8593,7 @@ impl HipMoeOps {
             ];
             return unsafe {
                 self.qmvid_q8_iq4_xs_b32
-                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
+                    .launch(stream, (grid_x, count, 1), (32, br, 1), 0, &mut params)
             }
             .map(|_| true);
         }
@@ -8192,6 +8655,13 @@ impl HipMoeOps {
             return unsafe { f.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }.map(|_| true);
         }
         if ty == HipWType::Q4K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            if k == 512 && !legacy_rows && qmvid_q4k_sw16_enabled() {
+                return unsafe {
+                    self.qmvid_q8_q4_k_sw16
+                        .launch(stream, (m.div_ceil(8), count, 1), (32, 4, 1), 0, &mut params)
+                }
+                .map(|_| true);
+            }
             return unsafe {
                 self.qmvid_q8_q4_k_b32
                     .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)

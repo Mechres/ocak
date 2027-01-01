@@ -854,13 +854,36 @@ impl HipGraphExec {
             .graph_launch
             .ok_or_else(|| HipError::Symbol("hipGraphLaunch unavailable".into()))?;
         let prof = hip_profile_on() && !IN_CAPTURE.with(|c| c.get() > 0);
-        if prof {
+        // GPU-event mode times graph replays between events without a host sync per replay, so the
+        // queue stays full and host gaps do not inflate the measured graph time.
+        let prof_events = prof && hip_profile_events_on() && ensure_profile_events(&self.ctx);
+        if prof && !prof_events {
             let _ = stream.synchronize();
         }
-        let t0 = prof.then(std::time::Instant::now);
+        let t0 = (prof && !prof_events).then(std::time::Instant::now);
+        if prof_events {
+            if PROFILE_EVENTS.with(|cell| cell.borrow().as_ref().is_some_and(|pe| pe.pending.len() >= PROFILE_EVENT_PAIRS)) {
+                flush_profile_events();
+            }
+            PROFILE_EVENTS.with(|cell| {
+                if let Some(pe) = cell.borrow().as_ref() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p].record(stream);
+                }
+            });
+        }
         crate::audit::record_graph_launch();
         let rc = self.ctx.api.check(unsafe { launch(self.raw, stream.raw) });
-        if prof {
+        if prof_events {
+            PROFILE_EVENTS.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if let Some(pe) = slot.as_mut() {
+                    let p = pe.pending.len();
+                    let _ = pe.events[2 * p + 1].record(stream);
+                    pe.pending.push((self.label.clone(), p));
+                }
+            });
+        } else if prof {
             let _ = stream.synchronize();
             if let Some(t0) = t0 {
                 hip_profile_add(&self.label, t0.elapsed().as_secs_f64());
