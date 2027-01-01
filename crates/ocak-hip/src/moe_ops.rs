@@ -3285,6 +3285,44 @@ void qmvid_q8_q4_k_b32(
     if (tid == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
 }
 
+// Q4_K k=512 indexed matvec with 16-lane subwarps (2 rows per warp): the full-warp kernel
+// leaves lanes 16..31 idle at kblocks=16. Same per-lane block order and shuffle tree.
+extern "C" __global__ __launch_bounds__(128)
+void qmvid_q8_q4_k_sw16(
+    const u8* __restrict__ w, const u32x4* __restrict__ xq4, const f32x4* __restrict__ xsc,
+    float* __restrict__ y, const u32* __restrict__ tbl, const u32* __restrict__ ids,
+    u32 slot_base, u32 y_off, u32 k, u32 m, u32 row_bytes, u64 slice_bytes, u32 x_stride_blk
+) {
+    (void)tbl;
+    u32 tid = threadIdx.x;
+    u32 sub = tid >> 4;
+    u32 slane = tid & 15u;
+    u32 row = (blockIdx.x * 4u + threadIdx.y) * 2u + sub;
+    u32 s = blockIdx.y;
+    float acc = 0.0f;
+    if (row < m) {
+        const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
+        u32 rb = row * row_bytes;
+        u32 kblocks = k >> 5;
+        u32 xb0 = qmvid_xb0(s, x_stride_blk);
+        for (u32 blk = slane; blk < kblocks; blk += 16u) {
+            u32 q[8]; float d, mn;
+            dqi32_moe_q4_k(w32, rb, blk, q, d, mn);
+            u32x4 xa = xq4[(xb0 + blk) * 2u];
+            u32x4 xc = xq4[(xb0 + blk) * 2u + 1u];
+            i32 sd = sdot4_zero(q[0], xa.x);
+            sd = sdot4(q[1], xa.y, sd); sd = sdot4(q[2], xa.z, sd); sd = sdot4(q[3], xa.w, sd);
+            sd = sdot4(q[4], xc.x, sd); sd = sdot4(q[5], xc.y, sd); sd = sdot4(q[6], xc.z, sd); sd = sdot4(q[7], xc.w, sd);
+            f32x4 xs = xsc[xb0 + blk];
+            acc = __fmaf_rn(d * xs.x, (float)sd, acc);
+            acc = __fmaf_rn(-mn, xs.y + xs.z, acc);
+        }
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor(acc, off, 16);
+    if (slane == 0u && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
+}
+
 __device__ __forceinline__ void dqi32_moe_q5_k(
     const u32* __restrict__ w32, u32 rb, u32 blk, u32 q[8], float& d, float& mn
 ) {
@@ -5892,6 +5930,13 @@ pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 
 /// True when the double-buffered two-kblock grouped kernels are used (`OCAK_HIP_QMMG_X2=0`
 /// falls back to the single-kblock ones).
+/// True when the k=512 Q4_K indexed matvec uses 16-lane subwarps (`OCAK_HIP_QMVID_Q4K_SW=0`
+/// restores the full-warp kernel).
+fn qmvid_q4k_sw16_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("OCAK_HIP_QMVID_Q4K_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
+}
+
 fn qmmg_x2_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMMG_X2").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
@@ -5999,6 +6044,7 @@ pub struct HipMoeOps {
     qmvid_q8_q6_k_b32: HipFunction,
     qmvid_q8_q4_k: HipFunction,
     qmvid_q8_q4_k_b32: HipFunction,
+    qmvid_q8_q4_k_sw16: HipFunction,
     qmvid_q8_q5_k: HipFunction,
     qmvid_q8_q5_k_b32: HipFunction,
     hc_sinkhorn_f32: HipFunction,
@@ -6120,6 +6166,7 @@ impl HipMoeOps {
             qmvid_q8_q6_k_b32: module.function("qmvid_q8_q6_k_b32")?,
             qmvid_q8_q4_k: module.function("qmvid_q8_q4_k")?,
             qmvid_q8_q4_k_b32: module.function("qmvid_q8_q4_k_b32")?,
+            qmvid_q8_q4_k_sw16: module.function("qmvid_q8_q4_k_sw16")?,
             qmvid_q8_q5_k: module.function("qmvid_q8_q5_k")?,
             qmvid_q8_q5_k_b32: module.function("qmvid_q8_q5_k_b32")?,
             hc_sinkhorn_f32: module.function("hc_sinkhorn_f32")?,
@@ -8590,6 +8637,13 @@ impl HipMoeOps {
             return unsafe { f.launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params) }.map(|_| true);
         }
         if ty == HipWType::Q4K && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
+            if k == 512 && !legacy_rows && qmvid_q4k_sw16_enabled() {
+                return unsafe {
+                    self.qmvid_q8_q4_k_sw16
+                        .launch(stream, (m.div_ceil(8), count, 1), (32, 4, 1), 0, &mut params)
+                }
+                .map(|_| true);
+            }
             return unsafe {
                 self.qmvid_q8_q4_k_b32
                     .launch(stream, (m.div_ceil(4), count, 1), (32, 4, 1), 0, &mut params)

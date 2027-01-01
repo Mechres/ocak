@@ -299,6 +299,7 @@ mod tests {
             (GgmlType::IQ3S, HipWType::IQ3S),
             (GgmlType::IQ3XXS, HipWType::IQ3XXS),
             (GgmlType::IQ4XS, HipWType::IQ4XS),
+            (GgmlType::Q4K, HipWType::Q4K),
         ] {
             for (k, m) in [(512usize, 40usize), (2048usize, 40usize)] {
                 let mut rng = Lcg(0x51ed + k as u64 + m as u64);
