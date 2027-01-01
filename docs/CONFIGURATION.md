@@ -262,6 +262,7 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 | `OCAK_EMBD_VRAM=1` | HIP and Vulkan: keep a large untied `token_embd.weight` and Gemma 4's `per_layer_token_embd.weight` in VRAM. By default they live in host-visible memory (they are only gathered, one row per token): frees 400-550 MiB on 9B-27B Qwen models and ~1.8 GiB on Gemma 4 E2B / E4B, at the same speed. The VRAM that frees goes to resident layers when a dense model spills (Qwen3.8-27B Q2_K: 52 -> 55 of 64 layers in VRAM, decode +17%). |
 | `OCAK_HIP_INK_PB=N` | Inkling on HIP: prefill chunk in tokens (default 512; 256 is the fallback when the scratch does not fit). Each chunk re-stages every host-resident expert layer over PCIe, so 512 prefills about 40% faster than 256 on a 3k-token prompt; 1024 was slower again on a 12 GB card. `OCAK_HIP_INK_ATTN_OLD=1` goes back to the previous attention kernels. |
 | `OCAK_HIP_TRACE_LAYERS=1` | Debug: no decode graph capture, per-layer hidden-state checksums. |
+| `OCAK_HIP_CHECK=1` | Debug: when a prompt's logits come back as NaN or all zero, read the buffers on the GPU again and print where the bad values start (readback, output head or the first bad layer). Good results cost no extra GPU work, so the timing of the run does not change. |
 | `OCAK_HIP_DIR=PATH` | Folder with the HIP runtime libraries, searched before `HIP_PATH`, `ROCM_PATH` and `ROCM_HOME`. |
 | `OCAK_HIP_PROFILE=1` | Print the time per kernel at exit; every launch is waited for, so the run is slower. |
 

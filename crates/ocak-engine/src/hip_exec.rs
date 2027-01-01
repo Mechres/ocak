@@ -12,6 +12,7 @@ use ocak_hip::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
+mod check;
 mod decode;
 mod load;
 mod moe;
@@ -606,6 +607,7 @@ impl Executor for HipExec {
                 self.logits_buf
                     .download(bytemuck::cast_slice_mut(&mut self.logits))
                     .map_err(map_e)?;
+                self.check_logits(pos0 + offset, chunk.len(), row).map_err(map_e)?;
             }
             offset += chunk.len();
         }
