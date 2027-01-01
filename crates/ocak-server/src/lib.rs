@@ -16,6 +16,7 @@ mod tests;
 pub mod tools;
 mod video;
 mod vision;
+mod vision_cache;
 mod voice;
 
 use axum::middleware::{self};

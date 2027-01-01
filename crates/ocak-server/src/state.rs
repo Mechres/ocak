@@ -48,7 +48,7 @@ pub struct AppState {
     /// The voice of a chat model that speaks. Runs on the CPU.
     pub(crate) voices: crate::voice::Voices,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
-    pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
+    pub(crate) vision_cache: std::sync::Mutex<crate::vision_cache::VisionCache>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
@@ -690,9 +690,7 @@ impl AppState {
         let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m)).collect();
         let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
-            keys.iter()
-                .map(|k| c.iter().find(|(ck, _)| ck == k).map(|(_, v)| Arc::clone(v)))
-                .collect()
+            keys.iter().map(|k| c.get(k)).collect()
         };
         let todo: Vec<(usize, Media)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
         if !todo.is_empty() {
@@ -741,19 +739,15 @@ impl AppState {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                 }
             }
-            let encoded = encoded?;
-            let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, emb) in encoded {
-                found[i] = Some(Arc::clone(&emb));
-                c.retain(|(k, _)| *k != keys[i]);
-                c.push((keys[i].clone(), emb));
-            }
-            // A few recent pictures are enough for a conversation; embeddings of big images are tens of MB.
-            while c.len() > 4 {
-                c.remove(0);
+            for (i, emb) in encoded? {
+                found[i] = Some(emb);
             }
         }
-        Ok(found.into_iter().flatten().collect())
+        let media: Vec<_> = found.into_iter().flatten().collect();
+        let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.keep(keys.into_iter().zip(media.iter().cloned()));
+        drop(c);
+        Ok(media)
     }
 
     /// Whether closing `ocakd` saves the loaded model's cache or conversation (`OCAK_KV_CACHE_FILE`).
@@ -832,7 +826,7 @@ impl AppState {
             audio: Mutex::new(None),
             voices: Default::default(),
             downloads: Default::default(),
-            vision_cache: std::sync::Mutex::new(Vec::new()),
+            vision_cache: Default::default(),
             active_meta: std::sync::RwLock::new(None),
             templates: std::sync::RwLock::new(HashMap::new()),
             active_max_ctx: AtomicU64::new(0),

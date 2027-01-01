@@ -150,7 +150,7 @@ keeps such models on the llama-server bridge). The decoder runs on Vulkan, HIP (
 on Vulkan whichever decoder is chosen (0.2 s for 200 tokens, 0.7 s for 576, falls back to the CPU encoder when the GPU one cannot be set up; Muse Glimmer's
 1.9B-parameter encoder takes ~1.1 s for a 286-token image and ~2.6 s for 512, ~1.5 s / ~3.6 s when the decoder has filled
 VRAM and its weights stay in host memory, versus ~25 s / ~47 s on 12 CPU threads; Inkling-2's ~0.2 s for 256 tokens) and
-its output is cached per image; the KV pages of a prompt with an image are cached as well (keyed by the picture's
+its output is cached per image (the most recent ones, up to 256 MB of RAM); the KV pages of a prompt with an image are cached as well (keyed by the picture's
 content), so a conversation that keeps sending the same picture pays once. Images must be base64: OpenAI `image_url` / `input_image` with a `data:` URL, Anthropic `image` with a
 `base64` source; remote URLs are refused (400) rather than fetched. PNG and JPEG, up to 8 images per request.
 Each image is scaled (aspect ratio kept, sides multiples of 32; 48 for Gemma 4, 28 for Muse Glimmer; Inkling-2-Mini and Neutrino-2 keep the picture's size,
