@@ -230,8 +230,8 @@ with **NVIDIA GeForce RTX 3080 Ti** (Qwen3-4B Q4_K_M decodes at 160 tok/s; serve
 chat and streaming work), **AMD Radeon RX 7600 XT 16 GB** (RDNA3, including Qwen4-35B-A3B MoE
 with dynamic VRAM budgeting), and community-tested **AMD Radeon RX 6900 XT 16 GB** (RDNA2,
 Qwen4-35B-A3B at 1.4K tok/s prefill and 96–119 tok/s decode at 32K–60K context) and **AMD Radeon
-RX 5500 XT 8 GB** (RDNA1, `gfx1012`: Vulkan 1.4, greedy output bit-identical to the CPU reference
-on three small models, `count-test` passes with every `OCAK_KV_QUANT` layout; the experimental
+RX 5500 XT 8 GB** (RDNA1, `gfx1012`: Vulkan 1.4, greedy output the same as the CPU reference
+up to near-ties on three small models, `count-test` passes with every `OCAK_KV_QUANT` layout; the experimental
 Windows HIP path loads on `gfx1012` too, see docs/BENCHMARKS.md). Prebuilt `.zip` files are attached to GitHub Releases; to build
 from source install the [Vulkan SDK](https://vulkan.lunarg.com/) (for `glslangValidator`) and
 run `cargo build --release`.
