@@ -2789,7 +2789,7 @@ void qmvid_q8_iq4_xs_b32(
     if (kblocks <= 16u && legacy_rows == 0u) {
         u32 half = tid >> 4;
         u32 slane = tid & 15u;
-        row = (blockIdx.x * 16u + threadIdx.y) * 2u + half;
+        row = (blockIdx.x * blockDim.y + threadIdx.y) * 2u + half;
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
@@ -2812,7 +2812,7 @@ void qmvid_q8_iq4_xs_b32(
         }
         if ((tid == 0u || tid == 16u) && row < m) y[(u64)y_off + (u64)s * m + row] = acc;
     } else {
-        row = blockIdx.x * 16u + threadIdx.y;
+        row = blockIdx.x * blockDim.y + threadIdx.y;
         if (row < m) {
             const u32* w32 = (const u32*)(w + (u64)ids[slot_base + s] * slice_bytes);
             u32 rb = row * row_bytes;
@@ -5930,6 +5930,19 @@ pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 
 /// True when the double-buffered two-kblock grouped kernels are used (`OCAK_HIP_QMMG_X2=0`
 /// falls back to the single-kblock ones).
+/// Rows per workgroup (threadIdx.y extent) for `qmvid_q8_iq4_xs_b32`; `OCAK_HIP_QMVID_IQ4XS_ROWS`
+/// overrides (1..=16, default 4: VGPR 46 allows ~20 warps/CU, reached with 4-warp blocks).
+fn qmvid_iq4xs_rows() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_HIP_QMVID_IQ4XS_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (1..=16).contains(v))
+            .unwrap_or(4)
+    })
+}
+
 /// True when the k=512 Q4_K indexed matvec uses 16-lane subwarps (`OCAK_HIP_QMVID_Q4K_SW=0`
 /// restores the full-warp kernel).
 fn qmvid_q4k_sw16_enabled() -> bool {
@@ -8555,7 +8568,12 @@ impl HipMoeOps {
         }
         if ty == HipWType::IQ4XS && k.is_multiple_of(256) && slice_bytes.is_multiple_of(4) {
             // 32-weight block decoder with the codebook in registers; row-packed at k <= 512.
-            let grid_x = if k <= 512 && !legacy_rows { m.div_ceil(32) } else { m.div_ceil(16) };
+            let br = qmvid_iq4xs_rows();
+            let grid_x = if k <= 512 && !legacy_rows {
+                m.div_ceil(2 * br)
+            } else {
+                m.div_ceil(br)
+            };
             let mut legacy = u32::from(legacy_rows);
             let mut params: [*mut c_void; 14] = [
                 &mut wp as *mut _ as *mut c_void,
@@ -8575,7 +8593,7 @@ impl HipMoeOps {
             ];
             return unsafe {
                 self.qmvid_q8_iq4_xs_b32
-                    .launch(stream, (grid_x, count, 1), (32, 16, 1), 0, &mut params)
+                    .launch(stream, (grid_x, count, 1), (32, br, 1), 0, &mut params)
             }
             .map(|_| true);
         }
