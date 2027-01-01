@@ -1304,13 +1304,40 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   `588.4 / 507.2`; 5 `590.6 / 516.3`; 2 `~604 / 515`; 1 `~680 / 570`. Verify total ~1123 ->
   **~1096 ms** (-27 ms, -2.4%).
 
+### `7605c82` PLE page prefetch during prefill chunks
+
+- `spawn_ple_prefetch` starts a background thread before the first prefill chunk: it computes the
+  PLE n-gram rows for all later chunks from the full prompt history and faults their mmap pages in
+  parallel while chunk 0 runs on the GPU. Later `ple_embeddings_batch` gathers hit the page cache.
+  Hooked into both `forward_batch` and `forward_batch_collect_hiddens_tail`; `OCAK_PLE_PREFETCH=0`
+  disables. `PleHash` derives `Clone`; row-index logic factored into `ple_rows_for`.
+- **Measured (`HIP_AUDIT=1` + `ocak bench`, 6200 prompt)**:
+  - IQ4: `ple` 405.8 -> **65.6 ms**; prefill 5.10 s / 1229 tok/s -> **4.77 s / 1313 tok/s**
+    (-330 ms, +6.8%).
+  - IQ3: `ple` 431.3 -> **17.0 ms**; prefill 5.18 s / 1210 tok/s -> **4.72 s / 1326 tok/s**
+    (-460 ms, +9.6%).
+  - Both now at or above VK's 4.76 s / 1316 tok/s on the same 6200 prompt.
+- Host phase breakdown before the change (IQ4 6200, `HIP_AUDIT=1`): `ple` 393.6 ms, `hc_mix`
+  604.9, `attention` 885.6, `ffn` 2863.9 (nested `experts_gpu` 1009.7), total 4757 ms.
+
+### Negative: PolyStrata split-attend tiled sparse kernel (reverted)
+
+- Adapted `hip_split_attend.cuh` to sparse prefill (`qwen4_attn_sparse_split_gqa8t_f32`:
+  256-thread block, TILE=128 sparse keys, shared Q/K/V, 4 heads/thread scores, 8 heads/thread
+  values, KS=4 split, Q8-only, head_dim 256). Correct (maxdiff 8.9e-8) but slower: 992 ms initial,
+  966 ms after `#pragma unroll 1` (VGPR 200 -> 121), 726 ms after precomputing per-tile key row
+  bases in shared, vs GQA8 542 ms. Sparse prefill is compute-bound; register-resident GQA8 beats
+  shared-tile LDS traffic. Reverted.
+
 ### Verification and current status
 
-- Gates at `7308f26`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
+- Gates at `7605c82`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
   9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored; IQ3 MTP check `maxdiff 0.0000`, 45/60,
   `HIP MTP CHECK OK` (parity IQ3 + IQ4 `PARITY OK` at `f7e1245`). (Default rustc 1.101 clippy has
   new lints in unrelated crates; keep CI gates on 1.97.0.)
 - **Open PR**: https://github.com/Mechres/ocak/pull/179.
+- **Prefill 6200**: IQ4 4.77 s (1313 tok/s), IQ3 4.72 s (1326 tok/s) with PLE prefetch, vs VK
+  4.76 s (1316 tok/s).
 - **Decode verify gap**: ~1096 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
   sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
   (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
@@ -1318,6 +1345,6 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   (4-row blocks `bc70bbc`) 217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms,
   `qmv1_q6_k` output head 86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation),
   q6_k hc_up 157 -> 60 ms with `3416eac`. No dedup port, no row-tiled dense qmv.
-- **Next targets**: monitor PR #179; sparse remainder 542 vs VK 461 ms (blocked on VGPR for a
-  multi-warp block layout); decode verify large matvecs already near VRAM bandwidth; DeltaNet
-  ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+- **Next targets**: monitor PR #179 / push pending commits; sparse remainder 542 vs VK 461 ms
+  (blocked on GQA8 177 VGPR; split-attend tiled variant tried and reverted); decode verify large
+  matvecs already near VRAM bandwidth; DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
