@@ -231,7 +231,7 @@ It needs the files for audio input and for spoken replies (above). OpenBMB's mes
 | From | Message | |
 | :--- | :--- | :--- |
 | server | `session.queue_done` | Ready. |
-| client | `session.init` | `payload`: `system_prompt` (default `Streaming Omni Conversation.`, as in training), `generate_audio` (default true; false: text only, no voice files needed), `voice` (`normal` or `fast`), `tools` and `fc_duplex` (below). |
+| client | `session.init` | `payload`: `system_prompt` (default: `Streaming Omni Conversation.`, as in training, and that the model sees the user while pictures come; put your own after the same sentences, or it denies that it can see), `generate_audio` (default true; false: text only, no voice files needed), `voice` (`normal` or `fast`), `tools` and `fc_duplex` (below). |
 | server | `session.created` | `model`, `session_config` with the sample rates. Loading the model comes before it. |
 | client | `input.append` | `input`: `audio` (base64 of 32-bit float samples, 16 kHz, one channel; or a WAV file), `input_id` (comes back in the answers), `video_frames` (what the camera sees: up to 4 PNG or JPEG pictures as base64 or `data:` URLs, one is usual), `force_listen` (true: do not start to speak). Send sound all the time, also silence, best a second at a time. |
 | server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `vision_encode_ms`, `p_speak`, `kv_cache_length`. |

@@ -56,7 +56,7 @@ def main():
     p.add_argument("--api-key")
     p.add_argument("--file", help="a WAV file instead of the microphone")
     p.add_argument("--fast", action="store_true", help="the faster voice, for slower CPUs")
-    p.add_argument("--system", default="Streaming Omni Conversation.", help="the system prompt")
+    p.add_argument("--system", help="another system prompt than the server's")
     a = p.parse_args()
 
     headers = {"Authorization": f"Bearer {a.api_key}"} if a.api_key else {}
@@ -73,7 +73,7 @@ def main():
     with connect(a.url, additional_headers=headers, max_size=None) as ws:
         ws.send(json.dumps({
             "type": "session.init",
-            "payload": {"system_prompt": a.system, "voice": "fast" if a.fast else "normal"},
+            "payload": {**({"system_prompt": a.system} if a.system else {}), "voice": "fast" if a.fast else "normal"},
         }))
         for message in ws:
             m = json.loads(message)

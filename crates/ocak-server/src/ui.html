@@ -2410,6 +2410,8 @@ function b64(bytes) {
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
+// What the model has to know in a live conversation (SYSTEM_PROMPT in realtime.rs). It goes before a system prompt of the user's own; after it, the model denied seeing anything.
+const LIVE_PROMPT = 'Streaming Omni Conversation.\nYou are talking with the user live. You hear them, and when their camera is on, you see them: a picture comes every second. When no picture comes, the camera is off and you see nothing.';
 async function startLive() {
   if (live || busy) return;
   if (rec) { $('status').textContent = 'Stop the recording first'; return; }
@@ -2472,7 +2474,7 @@ async function startLive() {
       key ? ['map.realtime', 'map-api-key.' + key] : ['map.realtime']);
   } catch (e) { return endLive(key ? 'A browser cannot send this API key here: it may only have letters, digits and - _ . ~' : e.message); }
   l.ws.onopen = () => l.ws.send(JSON.stringify({ type: 'session.init', payload: {
-    ...(settings.system.trim() ? { system_prompt: settings.system.trim() } : {}),
+    ...(settings.system.trim() ? { system_prompt: LIVE_PROMPT + '\n' + settings.system.trim() } : {}),
     generate_audio: hasVoice(), voice: settings.own_voice === 'fast' ? 'fast' : 'normal',
   } }));
   l.ws.onmessage = e => { if (live === l) onLive(l, JSON.parse(e.data)); };

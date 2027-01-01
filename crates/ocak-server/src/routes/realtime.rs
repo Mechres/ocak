@@ -46,7 +46,10 @@ const MOST_MESSAGE: usize = 16 << 20;
 const START_WAIT: Duration = Duration::from_secs(30);
 /// A connection from which nothing comes for this long is given up.
 const QUIET_WAIT: Duration = Duration::from_secs(300);
-const SYSTEM_PROMPT: &str = "Streaming Omni Conversation.";
+/// The model's own first sentence, and what it otherwise gets wrong: it denied that it can see the user with the camera on, and
+/// made up what it sees with the camera off. `ui.html` has the same text for a system prompt of the user.
+const SYSTEM_PROMPT: &str = "Streaming Omni Conversation.\nYou are talking with the user live. You hear them, and when their \
+camera is on, you see them: a picture comes every second. When no picture comes, the camera is off and you see nothing.";
 /// The model's own prompt for conversations with tools (openbmb/MiniCPM-o-5_5, Apache 2.0), without its last sentence, which
 /// is about a recording of a voice.
 const AGENT_PROMPT: &str = "You are operating in duplex Agent mode. The timeline is organized into units of approximately one \
@@ -848,6 +851,7 @@ impl Talk {
         let path = path.ok_or_else(|| Refusal::wrong("pictures need MiniCPM-o-5_5-vision-F16.gguf next to the model"))?;
         let eye = self.st.ensure_vision(&self.model.entry, path).await.map_err(Refusal::failed)?;
         self.eye = Some(Arc::clone(&eye));
+        tracing::info!("live conversation: the first picture came");
         Ok(eye)
     }
 
