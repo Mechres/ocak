@@ -188,7 +188,7 @@ have no audio encoder (400).
 `audio/MiniCPM-o-5_5-audio-F16.gguf` in OpenBMB's repository: put it next to the model (or anywhere in the models folders, with its
 name unchanged). `vision/MiniCPM-o-5_5-vision-F16.gguf` is only needed for pictures. One second of audio becomes 10 decoder tokens. The encoder,
 Whisper medium's with a view of one second ahead, takes about 0.4 s per 30 s of audio on Vulkan (RX 6700 XT) and 7 s on the CPU
-(Ryzen 5 5600). Clips and pictures can be mixed in any order.
+(Ryzen 5 5600). A clip goes to the CPU when the GPU has no memory left for it. Clips and pictures can be mixed in any order.
 
 **Spoken replies (MiniCPM-o 5.5; native).** The model can answer with its own voice, as in OpenAI's API:
 

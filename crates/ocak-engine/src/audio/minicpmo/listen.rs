@@ -45,6 +45,10 @@ struct Gpu {
     enc: super::super::encoder::vk::AudioEncoderVk,
 }
 
+/// Convolution `i` over `n` rows, and the transformer blocks over `n` rows.
+type ConvFn<'a> = dyn Fn(usize, &[f32], usize) -> Result<Vec<f32>, EngineError> + 'a;
+type BlocksFn<'a> = dyn Fn(Vec<f32>, usize) -> Result<Vec<f32>, EngineError> + 'a;
+
 fn bad(m: impl Into<String>) -> EngineError {
     EngineError::Unsupported(format!("MiniCPM-o audio input: {}", m.into()))
 }
@@ -165,30 +169,14 @@ impl MiniCpmAudio {
         (m, n)
     }
 
-    fn conv(&self, i: usize, x: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
-        let c = &self.conv[i];
-        #[cfg(feature = "vulkan")]
-        if let Some(g) = &self.gpu {
-            let [w, b] = &g.conv[i];
-            return super::super::encoder::vk::unfolded_conv(&g.ctx, w, b, &c.unfold(x, n), c.k, c.m);
-        }
-        Ok(c.run(x, n))
-    }
-
-    fn piece(&self, samples: &[f32], out: &mut Vec<Vec<f32>>) -> Result<(), EngineError> {
+    fn piece(&self, samples: &[f32], conv: &ConvFn, blocks: &BlocksFn, out: &mut Vec<Vec<f32>>) -> Result<(), EngineError> {
         let (mel, n) = self.mel(samples);
-        let h = self.conv(0, &mel, n)?;
-        let mut h = self.conv(1, &h, n)?;
+        let h = conv(0, &mel, n)?;
+        let mut h = conv(1, &h, n)?;
         let n = n.div_ceil(STRIDE);
         debug_assert!(n <= self.n_ctx);
         add(&mut h, &self.pos);
-        #[cfg(feature = "vulkan")]
-        let h = match &self.gpu {
-            Some(g) => g.enc.run(&h, n)?,
-            None => self.enc.run(h, n),
-        };
-        #[cfg(not(feature = "vulkan"))]
-        let h = self.enc.run(h, n);
+        let h = blocks(h, n)?;
         let mut h = apply(&self.mm[0], &self.g, &self.post.rows(&h, EPS), n);
         h.par_iter_mut().for_each(|v| *v = v.max(0.0));
         let h = apply(&self.mm[1], &self.g, &h, n);
@@ -203,8 +191,25 @@ impl MiniCpmAudio {
         Ok(())
     }
 
-    /// Encodes 16 kHz mono samples.
+    /// Encodes 16 kHz mono samples, on the GPU after `use_gpu`.
     pub fn encode(&self, samples: &[f32]) -> Result<VisionEmbeds, EngineError> {
+        #[cfg(feature = "vulkan")]
+        if let Some(g) = &self.gpu {
+            let conv = |i: usize, x: &[f32], n: usize| {
+                let (c, [w, b]) = (&self.conv[i], &g.conv[i]);
+                super::super::encoder::vk::unfolded_conv(&g.ctx, w, b, &c.unfold(x, n), c.k, c.m)
+            };
+            return self.encode_with(samples, &conv, &|h, n| g.enc.run(&h, n));
+        }
+        self.encode_on_cpu(samples)
+    }
+
+    /// `encode` on the CPU, also after `use_gpu`.
+    pub fn encode_on_cpu(&self, samples: &[f32]) -> Result<VisionEmbeds, EngineError> {
+        self.encode_with(samples, &|i, x, n| Ok(self.conv[i].run(x, n)), &|h, n| Ok(self.enc.run(h, n)))
+    }
+
+    fn encode_with(&self, samples: &[f32], conv: &ConvFn, blocks: &BlocksFn) -> Result<VisionEmbeds, EngineError> {
         if samples.is_empty() {
             return Err(EngineError::Context("empty audio".into()));
         }
@@ -213,11 +218,11 @@ impl MiniCpmAudio {
         let mut out = Vec::new();
         for x in samples.chunks(SEGMENT) {
             if x.len() >= least {
-                self.piece(x, &mut out)?;
+                self.piece(x, conv, blocks, &mut out)?;
             } else if out.is_empty() {
                 let mut x = x.to_vec();
                 x.resize(least, 0.0);
-                self.piece(&x, &mut out)?;
+                self.piece(&x, conv, blocks, &mut out)?;
             }
         }
         Ok(VisionEmbeds::new_audio(out))
@@ -297,6 +302,10 @@ mod tests {
                 t.elapsed().as_secs_f64()
             );
             assert!(e < 5e-3, "{n} samples: {e}");
+            assert!(
+                gpu.encode_on_cpu(&x).unwrap().main == a.main,
+                "{n} samples: the CPU gives something else after `use_gpu`"
+            );
         }
     }
 
