@@ -2720,7 +2720,24 @@ impl Qwen4VkExec {
             GMixer::Linear { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) as usize,
             GMixer::Full { .. } => 0,
         });
-        (hist, device.sum())
+        (hist, device.sum::<usize>() + self.raw_blocks(0).iter().map(|b| b.2).sum::<usize>())
+    }
+
+    /// Where the raw indexer keys of the block with position `pos` are in each full layer: buffer, offset and length in bytes.
+    /// The ring overwrites them, but the block is pooled only once it is complete, so a state taken inside it keeps them.
+    fn raw_blocks(&self, pos: usize) -> Vec<(&Buffer, u64, usize)> {
+        let (_, dim, _, kpool) = self.cpu.idx_params();
+        if kpool == 0 {
+            return Vec::new();
+        }
+        let ring = self.raw_ring_toks();
+        debug_assert!(ring.is_multiple_of(kpool));
+        let at = (pos / kpool * kpool % ring * dim * 4) as u64;
+        let raw = self.layers.iter().filter_map(|l| match &l.mixer {
+            GMixer::Full { idx: Some(ix), .. } => Some(&ix.raw),
+            _ => None,
+        });
+        raw.map(|b| (b, at, kpool * dim * 4)).collect()
     }
 
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
@@ -6190,7 +6207,8 @@ impl Executor for Qwen4VkExec {
         Ok(())
     }
 
-    /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.
+    /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states, and the raw
+    /// indexer keys of the unfinished block.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
         let (toks, _) = self.cpu.cpu_snapshot();
         let mut hist = vec![0f32; self.linear_state_sizes().0];
@@ -6212,6 +6230,11 @@ impl Executor for Qwen4VkExec {
                     self.ctx.download(st, 0, &mut out[at..]).map_err(be)?;
                 }
             }
+        }
+        for (raw, from, n) in self.raw_blocks(toks.len()) {
+            let at = out.len();
+            out.resize(at + n, 0u8);
+            self.ctx.download(raw, from, &mut out[at..]).map_err(be)?;
         }
         Ok(Some(out))
     }
@@ -6247,6 +6270,10 @@ impl Executor for Qwen4VkExec {
                     at += sz;
                 }
             }
+        }
+        for (raw, from, n) in self.raw_blocks(toks.len()) {
+            self.ctx.upload(raw, from, &states[at..at + n]).map_err(be)?;
+            at += n;
         }
         if !hist.is_empty() {
             self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
@@ -6575,6 +6602,49 @@ mod tests {
         let d = maxdiff(ex.logits(), &seq_alt);
         eprintln!("after rollback: max |diff| {d:.4}");
         assert!(d < 0.5, "rollback state diverges: {d}");
+    }
+
+    /// A state taken inside an indexer block, then more tokens than the ring of raw keys holds: the block comes out the same
+    /// when the sequence goes on from that state.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn resumed_state_completes_its_indexer_block() {
+        let Some(g) = model() else { return };
+        let mut ex = Qwen4VkExec::new(g, 16384).unwrap();
+        let (_, dim, _, kpool) = ex.cpu.idx_params();
+        let p = 5 * kpool + kpool / 2 + 3;
+        let toks = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 1000 + (i * 7919 + seed * 104729) % 60000).collect() };
+        let (start, other, next) = (toks(p, 1), toks(ex.raw_ring_toks() + 2 * kpool, 2), toks(3 * kpool, 3));
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let bytes = dim * ex.pooled_elem_bytes();
+        let block = |ex: &Qwen4VkExec| -> Vec<Vec<u8>> {
+            let full = ex.layers.iter().filter_map(|l| match &l.mixer {
+                GMixer::Full { idx: Some(ix), .. } => Some(&ix.pooled),
+                _ => None,
+            });
+            full.map(|b| {
+                let mut row = vec![0u8; bytes];
+                ex.ctx.download(b, (p / kpool * bytes) as u64, &mut row).unwrap();
+                row
+            })
+            .collect()
+        };
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&start, 0, &[], out).unwrap();
+        let state = ex.export_linear_state().unwrap().unwrap();
+        ex.forward_batch(&next, p, &[], out).unwrap();
+        let (want, logits) = (block(&ex), ex.logits().to_vec());
+        ex.forward_batch(&other, p + next.len(), &[], out).unwrap();
+        assert!(ex.import_linear_state(&state).unwrap());
+        ex.forward_batch(&next, p, &[], out).unwrap();
+        assert!(
+            !want.is_empty() && want == block(&ex),
+            "the block was pooled from other tokens' keys"
+        );
+        assert!(maxdiff(ex.logits(), &logits) < 1e-3);
     }
 
     /// Multi-slot decode reproduces solo decode: four sequences prefilled into slots, then stepped together with
