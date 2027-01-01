@@ -1134,8 +1134,57 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
+        self.attn_sparse_from(
+            q,
+            kv,
+            layer_kv_off,
+            page_table,
+            ids,
+            cnt,
+            out,
+            0,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            kpool,
+            top,
+            scale,
+            batch,
+        );
+    }
+
+    /// `attn_sparse` for the token rows of `q`, `ids` and `out` from `row` on (`cnt` always from its start). One KV head may
+    /// have a multiple of 8 query heads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse_from(
+        &mut self,
+        q: &Buffer,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        out: &Buffer,
+        row: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        batch: u32,
+    ) {
         assert_eq!(head_dim, 256, "attn_sparse is written for 256-wide heads");
-        assert_eq!(n_heads / n_kv_heads, 8, "attn_sparse is written for 8 query heads per KV head");
+        // The shader takes 8 query heads per KV head: more of them on a single KV head run as several passes.
+        let passes = n_heads / n_kv_heads / 8;
+        assert!(
+            n_heads == 8 * passes * n_kv_heads && (passes == 1 || n_kv_heads == 1),
+            "attn_sparse is written for 8 query heads per KV head"
+        );
+        let row_floats = (n_heads * head_dim) as u64;
+        let (row_off, ids_off) = (row as u64 * row_floats, (row * top) as u64 * 4);
         // Decode-sized batches would run only `n_kv_heads * batch` workgroups, each walking the whole context:
         // split the positions over several workgroups and merge their partial softmax states.
         let stride = head_dim + 2;
@@ -1157,36 +1206,42 @@ impl<'a> Recorder<'a> {
             scratch_off = off_u32(self.scratch_cursor / 4);
             self.scratch_cursor += bytes;
         }
-        let pc = [
-            off_u32(layer_kv_off),
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            pos0,
-            kpool,
-            top,
-            scale.to_bits(),
-            n_splits,
-            scratch_off,
-        ];
+        let pc = |pass: u32| {
+            [
+                off_u32(layer_kv_off),
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos0,
+                kpool,
+                top,
+                scale.to_bits(),
+                n_splits,
+                scratch_off + pass * 8 * n_splits * stride,
+            ]
+        };
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
-            self.hadamard(q, 0, None, q, 0, n_heads * head_dim, bs, batch, false, None);
+            self.hadamard(q, row_off, None, q, row_off, n_heads * head_dim, bs, batch, false, None);
             self.dep_barrier();
         }
-        self.dispatch_raw(
-            self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
-            &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
-            bytemuck::cast_slice(&pc),
-            n_kv_heads,
-            batch,
-            n_splits,
-        );
+        for pass in 0..passes {
+            let heads = (row_off + (pass * 8 * head_dim) as u64) * 4;
+            self.dispatch_at(
+                self.ctx.pipelines.attn_sparse.as_ref().expect("attn_sparse requires shaderFloat16"),
+                &[q.buf, kv.buf, page_table.buf, ids.buf, cnt.buf, out.buf, scratch],
+                &[heads, 0, 0, ids_off, 0, heads],
+                bytemuck::cast_slice(&pc(pass)),
+                n_kv_heads,
+                batch,
+                n_splits,
+            );
+        }
         if n_splits > 1 {
             self.dep_barrier();
             for t in 0..batch {
                 let pc2 = [
                     scratch_off + t * n_heads * n_splits * stride,
-                    t * n_heads * head_dim,
+                    off_u32(row_off) + t * n_heads * head_dim,
                     head_dim,
                     n_splits,
                     0,
@@ -1203,7 +1258,7 @@ impl<'a> Recorder<'a> {
         }
         if let Some(bs) = kv_hadamard_v_bs(head_dim) {
             self.dep_barrier();
-            self.hadamard(out, 0, None, out, 0, n_heads * head_dim, bs, batch, true, None);
+            self.hadamard(out, row_off, None, out, row_off, n_heads * head_dim, bs, batch, true, None);
         }
     }
 

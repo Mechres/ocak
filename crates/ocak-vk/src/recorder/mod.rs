@@ -8,6 +8,7 @@ pub(crate) mod packed;
 use crate::*;
 use ash::vk;
 pub use attention::inkling_attn_splits;
+pub use ops::IdxPick;
 pub use packed::{PackedInput, TrellisBuffers};
 
 /// Most tokens per row `Recorder::canvas_sample` lists: those of at least probability `1 / CANVAS_LIST`.
@@ -211,12 +212,20 @@ impl<'a> Recorder<'a> {
     }
 
     pub(crate) fn dispatch_raw(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
+        self.dispatch_at(pipe, bufs, &[], pc, gx, gy, gz);
+    }
+
+    /// `dispatch_raw` with the buffers bound from these byte offsets on (0 past the end of `offs`). They must be multiples of
+    /// the device's storage buffer alignment (at most 256).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_at(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], offs: &[u64], pc: &[u8], gx: u32, gy: u32, gz: u32) {
         debug_assert!(bufs.len() <= 16);
         self.q8_cache.clear();
         unsafe {
             let mut infos = [vk::DescriptorBufferInfo::default(); 16];
             for (i, &b) in bufs.iter().enumerate() {
-                infos[i] = vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE);
+                let off = offs.get(i).copied().unwrap_or(0);
+                infos[i] = vk::DescriptorBufferInfo::default().buffer(b).offset(off).range(vk::WHOLE_SIZE);
             }
             self.ctx
                 .device

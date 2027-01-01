@@ -176,6 +176,10 @@ pub(crate) struct Pipelines {
     pub(crate) idx_topk: PipelineBundle,
     pub(crate) idx_score: PipelineBundle,
     pub(crate) idx_score4: PipelineBundle,
+    pub(crate) idx_score_signed: PipelineBundle,
+    pub(crate) idx_score4_signed: PipelineBundle,
+    pub(crate) idx_topk_signed: PipelineBundle,
+    pub(crate) layernorm_rows_f16: PipelineBundle,
     pub(crate) attn_sparse: Option<PipelineBundle>,
     pub(crate) split_qg: PipelineBundle,
     pub(crate) mul_sigmoid: PipelineBundle,
@@ -433,6 +437,10 @@ impl Pipelines {
             &self.idx_topk,
             &self.idx_score,
             &self.idx_score4,
+            &self.idx_score_signed,
+            &self.idx_score4_signed,
+            &self.idx_topk_signed,
+            &self.layernorm_rows_f16,
             &self.split_qg,
             &self.mul_sigmoid,
             &self.mul_head_sigmoid,
@@ -939,6 +947,30 @@ impl Pipelines {
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
+            idx_score_signed: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/idx_score_signed.spv")),
+                "idx_score_signed",
+                5,
+                32,
+            )?,
+            idx_score4_signed: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4_signed.spv")),
+                "idx_score4_signed",
+                5,
+                32,
+            )?,
+            idx_topk_signed: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk_signed.spv")),
+                "idx_topk_signed",
+                5,
+                32,
+            )?,
+            layernorm_rows_f16: bp(
+                include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows_f16.spv")),
+                "layernorm_rows_f16",
+                4,
+                16,
+            )?,
             attn_sparse: if !has_fp16 {
                 None
             } else if has_mixed_dot {

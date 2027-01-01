@@ -1804,7 +1804,8 @@ fn qwen35moe_draft_head_matches() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_nemochonk(path: &std::path::Path) {
+/// `heads` of width `hd`, attending the `top_k` positions that an indexer of `idx_h` heads of width `idx_d` picks.
+fn build_nemochonk(path: &std::path::Path, (heads, hd): (usize, usize), (idx_h, idx_d): (usize, usize), top_k: u32) {
     let mut r = Rng(0x5E0C_404C_1122_3344);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -1841,8 +1842,7 @@ fn build_nemochonk(path: &std::path::Path) {
     };
 
     let e = E as u64; // 64
-    let hd = HD as u64; // 32
-    let nh = NH as u64; // 4
+    let (nh, hd) = (heads as u64, hd as u64);
     let n_layer = 3usize; // 0 = GDP+Dense, 1 = GDP+MoE, 2 = MQA+MoE
     let ff_dense = 64usize;
     let ff_exp = 32usize;
@@ -1857,8 +1857,6 @@ fn build_nemochonk(path: &std::path::Path) {
     let hd_tot = ssm_h * ssm_d;
     let hv_tot = ssm_h * ssm_v;
     let conv_ch = hd_tot + ssm_r * (hd_tot + hv_tot);
-    let idx_h = 2usize;
-    let idx_d = 16usize;
 
     let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
     for l in 0..n_layer {
@@ -1930,10 +1928,10 @@ fn build_nemochonk(path: &std::path::Path) {
         Kv::Str("general.architecture", "nemochonk".into()),
         Kv::U32("nemochonk.block_count", n_layer as u32),
         Kv::U32("nemochonk.embedding_length", E as u32),
-        Kv::U32("nemochonk.attention.head_count", NH as u32),
+        Kv::U32("nemochonk.attention.head_count", nh as u32),
         Kv::Ints("nemochonk.attention.head_count_kv", vec![0, 0, 1]),
-        Kv::U32("nemochonk.attention.key_length", HD as u32),
-        Kv::U32("nemochonk.attention.value_length", HD as u32),
+        Kv::U32("nemochonk.attention.key_length", hd as u32),
+        Kv::U32("nemochonk.attention.value_length", hd as u32),
         Kv::Ints("nemochonk.feed_forward_length", vec![ff_dense as i32, 0, 0]),
         Kv::Ints("nemochonk.expert_feed_forward_length", vec![0, ff_exp as i32, ff_exp as i32]),
         Kv::U32("nemochonk.expert_count", n_exp as u32),
@@ -1952,7 +1950,7 @@ fn build_nemochonk(path: &std::path::Path) {
         Kv::U32("nemochonk.ssm.inner_size", hv_tot as u32),
         Kv::U32("nemochonk.attention.indexer.head_count", idx_h as u32),
         Kv::U32("nemochonk.attention.indexer.key_length", idx_d as u32),
-        Kv::U32("nemochonk.attention.indexer.top_k", 2048),
+        Kv::U32("nemochonk.attention.indexer.top_k", top_k),
         Kv::U32("nemochonk.context_length", 256),
         Kv::F32("nemochonk.rope.freq_base", 10000.0),
         Kv::F32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5),
@@ -1964,7 +1962,7 @@ fn build_nemochonk(path: &std::path::Path) {
 #[test]
 fn nemochonk_cpu_and_vk_match() {
     let path = std::env::temp_dir().join(format!("ocak-nemochonk-synth-{}.gguf", std::process::id()));
-    build_nemochonk(&path);
+    build_nemochonk(&path, (NH, HD), (2, 16), 2048);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let toks = tokens();
 
@@ -2019,6 +2017,95 @@ fn nemochonk_cpu_and_vk_match() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Past `top_k` tokens every token attends only the positions its indexer picks: the same ones on the GPU as on the CPU, token by
+/// token, in one batch, in batches that start before and after the limit, and in a slot step with another sequence.
+#[test]
+fn nemochonk_sparse_attention_matches() {
+    // The shape of the released model has a score shader of its own.
+    for indexer in [(2, 16), (4, 128)] {
+        sparse_attention_matches(indexer);
+    }
+}
+
+fn sparse_attention_matches(indexer: (usize, usize)) {
+    let path = std::env::temp_dir().join(format!("ocak-nemochonk-sparse-{}-{}.gguf", indexer.0, std::process::id()));
+    build_nemochonk(&path, (16, 256), indexer, 64);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let toks: Vec<u32> = (0..200usize).map(|i| ((i * i * 7 + i * 13 + 5) % V) as u32).collect();
+    // The cache holds rounded keys and values, and the weights are random: near ties between tokens may fall either way, so this
+    // does not compare the best token.
+    let error = |a: &[f32], b: &[f32]| {
+        let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+        a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / peak
+    };
+    let close = |what: &str, a: &[f32], b: &[f32]| {
+        let err = error(a, b);
+        assert!(err < 0.03, "{what}: max err {err}");
+    };
+    let out = |logits| Out { logits, hidden: false };
+    let mut cpu = ocak_engine::nemochonk_exec::NemoChonkCpuExec::new(g.clone(), 256).unwrap();
+    let mut want = Vec::new();
+    for (i, &t) in toks.iter().enumerate() {
+        cpu.forward(t, i, &PT, out(true)).unwrap();
+        want.push(cpu.logits().to_vec());
+    }
+    #[cfg(feature = "vulkan")]
+    if ocak_vk::VkContext::new().is_ok() {
+        use ocak_engine::nemochonk_vk::NemoChonkVkExec;
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let new = || NemoChonkVkExec::new(g.clone(), 256).unwrap();
+        let n = toks.len();
+        let mut errors = Vec::new();
+        let mut vk = new();
+        for (i, &t) in toks.iter().enumerate() {
+            vk.forward(t, i, &PT, out(true)).unwrap();
+            errors.push(error(&want[i], vk.logits()));
+        }
+        // Where the last position picked and the next one score the same but for rounding, another one may be picked.
+        let off = errors.iter().filter(|&&e| e > 0.03).count();
+        assert!(off <= 4, "{off} of {n} tokens differ: {errors:?}");
+        for split in [0, 10, 64, 65, 130, 197] {
+            let mut vk = new();
+            if split > 0 {
+                vk.forward_batch(&toks[..split], 0, &PT, out(true)).unwrap();
+                close(&format!("first {split}"), &want[split - 1], vk.logits());
+            }
+            vk.forward_batch(&toks[split..], split, &PT, out(true)).unwrap();
+            close(&format!("after {split}"), &want[n - 1], vk.logits());
+        }
+        // One sequence below the limit and one above it share the steps.
+        let mut vk = new();
+        for (id, len) in [(0, 150), (1, 62)] {
+            assert!(vk.slot_state_alloc(id).unwrap());
+            vk.reset_recurrent().unwrap();
+            vk.forward_batch(&toks[..len], 0, &PT, out(true)).unwrap();
+            vk.slot_state_save(id).unwrap();
+        }
+        for k in 0..6 {
+            let step = |rec_slot: usize, pos: usize| ocak_engine::exec::SlotStep {
+                token: toks[pos],
+                pos,
+                page_table: &PT,
+                rec_slot,
+                rope_delta: 0,
+                swa_lease: 0,
+            };
+            let rows = vk.forward_multi_slot(&[step(0, 150 + k), step(1, 62 + k)]).unwrap().unwrap();
+            close(&format!("slot 0, step {k}"), &want[150 + k], &rows[0]);
+            close(&format!("slot 1, step {k}"), &want[62 + k], &rows[1]);
+        }
+        // The keys travel with a parked sequence.
+        vk.slot_state_load(0).unwrap();
+        assert!(vk.park_sequence(0, 156).unwrap());
+        vk.reset_recurrent().unwrap();
+        vk.forward_batch(&toks[20..190], 0, &PT, out(false)).unwrap();
+        assert!(vk.unpark_sequence(0).unwrap());
+        vk.forward_batch(&toks[156..], 156, &PT, out(true)).unwrap();
+        close("after parking", &want[n - 1], vk.logits());
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
 /// The linear state NemoChonk exports for prefix reuse resumes a sequence exactly: prefill a prefix, export, run
 /// unrelated tokens over the same positions, import, and the rest of the prompt gives bit-identical logits to an
 /// uninterrupted run with the same split.
@@ -2029,7 +2116,7 @@ fn nemochonk_vk_linear_state_round_trip() {
         return;
     }
     let path = std::env::temp_dir().join(format!("ocak-nemochonk-state-{}.gguf", std::process::id()));
-    build_nemochonk(&path);
+    build_nemochonk(&path, (NH, HD), (2, 16), 2048);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let toks = tokens();
     let k = 9;

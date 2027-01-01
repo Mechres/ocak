@@ -20,6 +20,31 @@ fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
     assert!((token as u64) < rows, "token {token} is outside the {rows}-row embedding table");
 }
 
+/// Shape and scratch of NemoChonk's indexer (`idx_score_signed`, `idx_pick`).
+pub struct IdxPick<'a> {
+    /// Order keys: rows of `stride` (a multiple of 64) u32.
+    pub score: &'a Buffer,
+    /// First row of `score` to use.
+    pub score_row: u32,
+    pub ids: &'a Buffer,
+    pub cnt: &'a Buffer,
+    pub top: u32,
+    pub n_heads: u32,
+    pub dim: u32,
+    pub stride: u32,
+}
+
+impl IdxPick<'_> {
+    fn pc(&self, pos: u32, row: u32) -> [u32; 8] {
+        let wscale = 1.0 / ((self.n_heads * self.dim) as f32).sqrt();
+        [pos, 1, self.top, self.n_heads, self.dim, self.stride, wscale.to_bits(), row]
+    }
+
+    fn score_off(&self) -> u64 {
+        self.score_row as u64 * self.stride as u64 * 4
+    }
+}
+
 impl<'a> Recorder<'a> {
     pub fn rms_norm(&mut self, x: &Buffer, x_off: u64, w: &Buffer, w_off: u64, out: &Buffer, out_off: u64, n: u32, eps: f32) {
         self.rms_norm_batch(x, x_off, w, w_off, out, out_off, n, eps, 1);
@@ -1776,6 +1801,74 @@ impl<'a> Recorder<'a> {
             }
             base += len;
         }
+    }
+
+    /// LayerNorm of `rows` rows of `n` (even, at most 256) floats into packed f16 rows, from row `out_row` of `out` on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm_rows_f16(
+        &mut self,
+        x: &Buffer,
+        x_off: u64,
+        w: &Buffer,
+        b: &Buffer,
+        out: &Buffer,
+        out_row: u32,
+        n: u32,
+        rows: u32,
+        eps: f32,
+    ) {
+        assert!(
+            n <= 256 && n.is_multiple_of(2),
+            "layernorm_rows_f16 packs rows of at most 256 floats"
+        );
+        let pc = [off_u32(x_off), off_u32(out_row as u64 * n as u64), n, eps.to_bits()];
+        self.dispatch_raw(
+            &self.ctx.pipelines.layernorm_rows_f16,
+            &[x.buf, w.buf, b.buf, out.buf],
+            bytemuck::cast_slice(&pc),
+            rows,
+            1,
+            1,
+        );
+    }
+
+    /// Scores of NemoChonk's indexer: for token rows `row..row + n` (at `pos..`) of `q` and `weight` (one weight per head),
+    /// every position up to the token's own, as order keys from row `s.score_row` of `s.score` on. Needs a barrier before `idx_pick`.
+    pub fn idx_score_signed(&mut self, q: &Buffer, weight: &Buffer, keys: &Buffer, s: &IdxPick<'_>, pos: u32, row: u32, n: u32) {
+        assert!(
+            s.n_heads * s.dim <= 1024 && s.n_heads <= 8,
+            "the indexer shaders hold at most 1024 floats and 8 heads"
+        );
+        if pos + n <= s.top {
+            return;
+        }
+        let pipe = if s.n_heads == 4 && s.dim == 128 && self.ctx.subgroup_size == 64 {
+            &self.ctx.pipelines.idx_score4_signed
+        } else {
+            &self.ctx.pipelines.idx_score_signed
+        };
+        self.dispatch_at(
+            pipe,
+            &[q.buf, keys.buf, s.score.buf, weight.buf, s.cnt.buf],
+            &[0, 0, s.score_off()],
+            bytemuck::cast_slice(&s.pc(pos, row)),
+            n,
+            (pos + n).div_ceil(64),
+            1,
+        );
+    }
+
+    /// The best `s.top` positions of those rows into `s.ids` / `s.cnt` (all of them while there are no more).
+    pub fn idx_pick(&mut self, s: &IdxPick<'_>, pos: u32, row: u32, n: u32) {
+        self.dispatch_at(
+            &self.ctx.pipelines.idx_topk_signed,
+            &[s.ids.buf, s.ids.buf, s.score.buf, s.ids.buf, s.cnt.buf],
+            &[0, 0, s.score_off()],
+            bytemuck::cast_slice(&s.pc(pos, row)),
+            n,
+            1,
+            1,
+        );
     }
 
     pub fn split_qg(&mut self, qg: &Buffer, q: &Buffer, g: &Buffer, n_heads: u32, head_dim: u32) {

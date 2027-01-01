@@ -184,7 +184,67 @@ enum VkMixer {
         wv: WeightBuf,
         wo: WeightBuf,
         mqa_idx: usize,
+        /// Absent when the indexer is not used (see `Indexer`).
+        idx: Option<MqaIndexer>,
     },
+}
+
+/// Weights of one attention layer's indexer.
+struct MqaIndexer {
+    q_norm: [Buffer; 2],
+    k_norm: [Buffer; 2],
+    q_b: WeightBuf,
+    key: WeightBuf,
+    proj: WeightBuf,
+}
+
+/// The "Lightning" indexer: past `top` tokens, each token attends only the `top` positions that score best for it. The
+/// positions' keys (packed f16) lie behind the KV buffers of the sequence, one buffer per attention layer.
+struct Indexer {
+    top: u32,
+    heads: u32,
+    dim: u32,
+    /// Order keys of `score_rows` tokens, `stride` positions each.
+    score: Buffer,
+    score_rows: u32,
+    stride: u32,
+    cnt: Buffer,
+    /// `top`, as the count of a row that is known to have that many.
+    full: Buffer,
+}
+
+impl Indexer {
+    /// Scratch for the scores: at most this, but always the rows of a multi-slot step.
+    const SCORE_BYTES: u64 = 16 << 20;
+
+    fn score_shape(max_ctx: usize) -> (u32, u32) {
+        let stride = max_ctx.next_multiple_of(64) as u64;
+        let rows = (Self::SCORE_BYTES / (stride * 4)).clamp(SLOT_ROWS as u64 * 2, 128);
+        (rows as u32, stride as u32)
+    }
+
+    /// Whether a context of `max_ctx` tokens needs the indexer and this GPU can run it.
+    fn wanted(ctx: &VkContext, cfg: &NemoChonkCfg, max_ctx: usize) -> bool {
+        if max_ctx <= cfg.idx_top_k || cfg.n_mqa_layers() == 0 || std::env::var("OCAK_NEMOCHONK_DENSE").is_ok_and(|v| v != "0") {
+            return false;
+        }
+        let heads_ok = cfg.head_dim == 256 && cfg.n_head > 0 && cfg.n_head.is_multiple_of(8);
+        let idx_ok = (1..=8).contains(&cfg.idx_n_head)
+            && cfg.idx_n_head * cfg.idx_head_dim <= 1024
+            && cfg.idx_head_dim <= 256
+            && cfg.idx_head_dim.is_multiple_of(2)
+            && cfg.idx_top_k > 0;
+        // The rows of a multi-slot step are bound at their offset.
+        let aligned = (cfg.idx_top_k * 4).is_multiple_of(256);
+        let ok = ctx.has_fp16() && heads_ok && idx_ok && aligned;
+        if !ok {
+            eprintln!(
+                "ocak: nemochonk vk: the sparse attention past {} tokens does not run on this GPU or model shape; attending every position instead",
+                cfg.idx_top_k
+            );
+        }
+        ok
+    }
 }
 
 enum MoeStorage {
@@ -284,6 +344,7 @@ struct VkScratch {
     logits: Buffer,
     argmax_out: Buffer,
     pt: Buffer,
+    indexer: Option<Indexer>,
 }
 
 /// CPU-side L1 VRAM expert slot manager for `MoeStorage::DiskCached` layers.
@@ -742,11 +803,16 @@ impl NemoChonkVkExec {
         // Allocate KV caches (8 MQA layers x 1 KV head x 256 dim -> very small) and GDP states first.
         let n_pages = max_ctx.div_ceil(PAGE_TOKENS);
         let conv_ch = cfg.gdp_conv_channels();
+        let use_indexer = Indexer::wanted(&ctx, &cfg, max_ctx);
+        let mut kv_page_bytes = vec![ocak_vk::kv_page_words(1, cfg.head_dim) as u64 * 4; cfg.n_mqa_layers()];
+        if use_indexer {
+            kv_page_bytes.extend(vec![(PAGE_TOKENS * cfg.idx_head_dim * 2) as u64; cfg.n_mqa_layers()]);
+        }
         let shape = SeqShape {
             n_rec: cfg.n_gdp_layers(),
             conv_bytes: ((cfg.ssm_d_conv - 1) * conv_ch * 4) as u64,
             state_bytes: (cfg.ssm_n_group * cfg.ssm_v_dim * cfg.ssm_d_state * 4) as u64,
-            kv_page_bytes: vec![ocak_vk::kv_page_words(1, cfg.head_dim) as u64 * 4; cfg.n_mqa_layers()],
+            kv_page_bytes,
             kv_rings: Vec::new(),
             first_cap: SLOT_CAP0,
             max_ctx,
@@ -846,6 +912,11 @@ impl NemoChonkVkExec {
                     trunk_non_exp += t.n_bytes;
                 }
             }
+            if use_indexer {
+                for s in ["indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.proj.weight"] {
+                    trunk_non_exp += g.tensor(&p(s)).map_or(0, |t| t.n_bytes);
+                }
+            }
             for s in [
                 "attn_norm.weight",
                 "ssm_conv1d.weight",
@@ -864,18 +935,37 @@ impl NemoChonkVkExec {
                 trunk_non_exp += t.n_bytes.max(t.n_elems() * 4);
             }
         }
+        // In an attention layer the buffers of the linear layers are free: the indexer borrows them (see `record_indexer`).
+        let conv_w = if use_indexer { conv_ch.max(ne).max(cfg.idx_top_k) } else { conv_ch };
+        let hv_w = if use_indexer {
+            hv_tot.max(cfg.idx_n_head * cfg.idx_head_dim)
+        } else {
+            hv_tot
+        };
+        let beta_w = if use_indexer {
+            (cfg.ssm_n_group * cfg.ssm_r).max(cfg.idx_n_head)
+        } else {
+            cfg.ssm_n_group * cfg.ssm_r
+        };
+        let (score_rows, score_stride) = Indexer::score_shape(max_ctx);
+        let score_len = if use_indexer {
+            score_rows as usize * score_stride as usize
+        } else {
+            0
+        };
         let scratch_bytes_for = |cand_pb: usize| -> u64 {
             let d_pb = cand_pb.min(MAX_DENSE_BT);
             let m_pb = cand_pb.min(MAX_MOE_BT);
-            let floats = cand_pb * (8 * ne + q_max + k_max + v_max + 2 * conv_ch
-                + cfg.ssm_n_group + cfg.ssm_n_group * cfg.ssm_r
-                + 2 * hv_tot + cfg.n_head * cfg.head_dim
+            let floats = cand_pb * (8 * ne + q_max + k_max + v_max + 2 * conv_w
+                + cfg.ssm_n_group + beta_w
+                + 2 * hv_w + cfg.n_head * cfg.head_dim
                 + cfg.n_expert + 3 * cfg.n_used + 2 * cfg.moe_latent + max_ff_exp)
                 + d_pb * max_ff
                 + m_pb * (cfg.n_used * max_ff_exp + cfg.n_used * cfg.moe_latent)
                 + 2 * (cfg.n_expert + cfg.n_expert * m_pb) // moe_list + moe_list_chunk
                 + SLOT_ROWS.max(5) * cfg.n_vocab
-                + 1 + cand_pb * cfg.n_used * 2;
+                + 1 + cand_pb * cfg.n_used * 2
+                + score_len;
             (floats as u64) * 4
         };
         let disk_mode = match (DiskCacheMode::from_env(), split_manifest.is_some()) {
@@ -922,6 +1012,23 @@ impl NemoChonkVkExec {
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         ctx.upload(&pt, 0, pt_bytes).map_err(|e| EngineError::Backend(e.to_string()))?;
 
+        let indexer = if use_indexer {
+            let full = mk(SLOT_ROWS)?;
+            ctx.upload(&full, 0, bytemuck::cast_slice(&[cfg.idx_top_k as u32; SLOT_ROWS]))
+                .map_err(|e| EngineError::Backend(e.to_string()))?;
+            Some(Indexer {
+                top: cfg.idx_top_k as u32,
+                heads: cfg.idx_n_head as u32,
+                dim: cfg.idx_head_dim as u32,
+                score: mk(score_len)?,
+                score_rows,
+                stride: score_stride,
+                cnt: mk(pb)?,
+                full,
+            })
+        } else {
+            None
+        };
         let b = VkScratch {
             streams: mk(pb * 3 * ne)?,
             tmp: mk(pb * ne)?,
@@ -931,12 +1038,12 @@ impl NemoChonkVkExec {
             q: mk(pb * q_max)?,
             k: mk(pb * k_max)?,
             v: mk(pb * v_max)?,
-            qkv_raw: mk(pb * conv_ch)?,
-            qkv_conv: mk(pb * conv_ch)?,
+            qkv_raw: mk(pb * conv_w)?,
+            qkv_conv: mk(pb * conv_w)?,
             alpha: mk(pb * cfg.ssm_n_group)?,
-            beta: mk(pb * cfg.ssm_n_group * cfg.ssm_r)?,
-            gdp_out: mk(pb * hv_tot)?,
-            gdp_gate: mk(pb * hv_tot)?,
+            beta: mk(pb * beta_w)?,
+            gdp_out: mk(pb * hv_w)?,
+            gdp_gate: mk(pb * hv_w)?,
             attn_out: mk(pb * cfg.n_head * cfg.head_dim)?,
             ffn_mid: mk(dense_pb * max_ff)?,
             r_logits: mk(pb * cfg.n_expert)?,
@@ -954,6 +1061,7 @@ impl NemoChonkVkExec {
             logits: mk(SLOT_ROWS.max(5) * cfg.n_vocab)?,
             argmax_out: mk(8)?,
             pt,
+            indexer,
         };
 
         // Re-query exact remaining VRAM after `VkScratch` allocation for MoE experts & caches.
@@ -1247,6 +1355,19 @@ impl NemoChonkVkExec {
                     wv: upload_weight(&ctx, &g, req_t(&g, &p("attn_v.weight"))?, false)?,
                     wo: upload_weight(&ctx, &g, req_t(&g, &p("attn_output.weight"))?, false)?,
                     mqa_idx,
+                    idx: if use_indexer {
+                        let vec = |s: &str| upload_f32(&ctx, &req_f32_vec(&g, &p(s))?);
+                        let mat = |s: &str| upload_weight(&ctx, &g, req_t(&g, &p(s))?, false);
+                        Some(MqaIndexer {
+                            q_norm: [vec("indexer.q_norm.weight")?, vec("indexer.q_norm.bias")?],
+                            k_norm: [vec("indexer.k_norm.weight")?, vec("indexer.k_norm.bias")?],
+                            q_b: mat("indexer.attn_q_b.weight")?,
+                            key: mat("indexer.attn_k.weight")?,
+                            proj: mat("indexer.proj.weight")?,
+                        })
+                    } else {
+                        None
+                    },
                 };
                 mqa_idx += 1;
                 m
@@ -1661,6 +1782,79 @@ impl NemoChonkVkExec {
         }
     }
 
+    /// Stores the indexer keys of the rows in `cur` and, for those past `top` tokens, leaves the positions to attend in
+    /// `qkv_conv` (`top` ids per row) and `Indexer::cnt`. `seqs`: see `run_chunk_inner`. Borrows `gdp_out` (raw keys),
+    /// `qkv_raw` (normed input), `gdp_gate` (queries) and `beta` (head weights) from the linear layers.
+    fn record_indexer(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        ix: &Indexer,
+        w: &MqaIndexer,
+        mqa_idx: usize,
+        seqs: &[(&crate::seq_store::SeqSet, u32)],
+        pos0: u32,
+        bt: u32,
+    ) {
+        let (b, ln_eps) = (&self.b, self.cfg.ln_eps);
+        let key_at = self.cfg.n_mqa_layers() + mqa_idx;
+        // (keys, first position, first row, rows) of every sequence.
+        let parts: Vec<(&Buffer, u32, u32, u32)> = match seqs {
+            [] => vec![(&self.seq.work.kv[key_at], pos0, 0, bt)],
+            s => s
+                .iter()
+                .enumerate()
+                .map(|(t, (s, pos))| (&s.kv[key_at], *pos, t as u32, 1))
+                .collect(),
+        };
+        let sparse = parts.iter().any(|p| p.1 + p.3 > ix.top);
+        Self::record_proj(rec, &w.key, &b.cur, &b.gdp_out, 0, bt);
+        if sparse {
+            let ne = self.cfg.n_embd as u32;
+            rec.layernorm_rows(&b.cur, 0, &w.q_norm[0], &w.q_norm[1], &b.qkv_raw, 0, ne, bt, ln_eps);
+            Self::record_proj(rec, &w.proj, &b.cur, &b.beta, 0, bt);
+        }
+        rec.barrier();
+        for &(keys, pos, row, n) in &parts {
+            let x_off = row as u64 * ix.dim as u64;
+            rec.layernorm_rows_f16(&b.gdp_out, x_off, &w.k_norm[0], &w.k_norm[1], keys, pos, ix.dim, n, ln_eps);
+        }
+        if !sparse {
+            return;
+        }
+        Self::record_proj(rec, &w.q_b, &b.qkv_raw, &b.gdp_gate, 0, bt);
+        rec.barrier();
+        let pick = |score_row: u32| ocak_vk::IdxPick {
+            score: &ix.score,
+            score_row,
+            ids: &b.qkv_conv,
+            cnt: &ix.cnt,
+            top: ix.top,
+            n_heads: ix.heads,
+            dim: ix.dim,
+            stride: ix.stride,
+        };
+        if seqs.is_empty() {
+            let mut at = 0;
+            while at < bt {
+                let n = ix.score_rows.min(bt - at);
+                rec.idx_score_signed(&b.gdp_gate, &b.beta, parts[0].0, &pick(0), pos0 + at, at, n);
+                rec.barrier();
+                rec.idx_pick(&pick(0), pos0 + at, at, n);
+                rec.barrier();
+                at += n;
+            }
+        } else {
+            for &(keys, pos, row, n) in &parts {
+                rec.idx_score_signed(&b.gdp_gate, &b.beta, keys, &pick(row), pos, row, n);
+            }
+            rec.barrier();
+            for &(_, pos, row, n) in parts.iter().filter(|p| p.1 + p.3 > ix.top) {
+                rec.idx_pick(&pick(row), pos, row, n);
+            }
+            rec.barrier();
+        }
+    }
+
     fn run_chunk(
         &mut self,
         tokens: &[u32],
@@ -2066,7 +2260,14 @@ impl NemoChonkVkExec {
                     Self::record_proj(&mut rec, wo, &self.b.gdp_gate, &self.b.upd, 0, bt);
                     rec.barrier();
                 }
-                VkMixer::Mqa { wq, wk, wv, wo, mqa_idx } => {
+                VkMixer::Mqa {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    mqa_idx,
+                    idx,
+                } => {
                     Self::record_proj(&mut rec, wq, &self.b.cur, &self.b.q, 0, bt);
                     Self::record_proj(&mut rec, wk, &self.b.cur, &self.b.k, 0, bt);
                     Self::record_proj(&mut rec, wv, &self.b.cur, &self.b.v, 0, bt);
@@ -2084,8 +2285,17 @@ impl NemoChonkVkExec {
                     } else {
                         rec.kv_write_batch(&self.b.k, 0, &self.b.v, 0, kv, 0, &self.b.pt, 0, pos0 as u32, hd, hd, bt);
                     }
+                    let ix = self.b.indexer.as_ref();
+                    if let (Some(ix), Some(w)) = (ix, idx) {
+                        self.record_indexer(&mut rec, ix, w, *mqa_idx, &seqs, pos0 as u32, bt);
+                    }
                     rec.barrier();
-                    if bt >= 16 {
+                    let scale = 1.0 / (hd as f32).sqrt();
+                    let sparse = ix.filter(|ix| seqs.is_empty() && pos0 as u32 + bt > ix.top);
+                    if let Some(ix) = sparse {
+                        let (q, ids, o) = (&self.b.q, &self.b.qkv_conv, &self.b.attn_out);
+                        rec.attn_sparse(q, kv, 0, &self.b.pt, ids, &ix.cnt, o, nh, 1, hd, pos0 as u32, 1, ix.top, scale, bt);
+                    } else if bt >= 16 {
                         rec.attention_prefill(
                             &self.b.q,
                             0,
@@ -2109,6 +2319,12 @@ impl NemoChonkVkExec {
                         let qd = (nh * hd) as u64;
                         for (t, (s, pos)) in seqs.iter().enumerate() {
                             let (t, kv, pos) = (t as u64, &s.kv[*mqa_idx], *pos);
+                            if let Some(ix) = ix.filter(|ix| pos + 1 > ix.top) {
+                                let (q, ids, o) = (&self.b.q, &self.b.qkv_conv, &self.b.attn_out);
+                                let (row, pt) = (t as u32, &self.b.pt);
+                                rec.attn_sparse_from(q, kv, 0, pt, ids, &ix.full, o, row, nh, 1, hd, pos, 1, ix.top, scale, 1);
+                                continue;
+                            }
                             rec.attention_swa(&self.b.q, t * qd, kv, 0, &self.b.pt, 0, &self.b.attn_out, t * qd, nh, 1, hd, pos, 0);
                         }
                     }

@@ -7,11 +7,28 @@
 //    whole GPU instead of one workgroup per token.
 //  default (idx_topk): one workgroup per token keeps the best `top` blocks (ties: lowest block index). With at most `top`
 //    visible blocks all of them are kept. ids[t][..] receives the block ids (unordered), cnt[t] their number.
+// -DSIGNED (NemoChonk; both dispatches): score[t][b] = sum_h weight[t][h] * wscale * relu(q_h . k_b) with the token's own head
+//    weights, which can be negative. `score` holds unsigned keys in the order of the floats, and the keys k_b are packed f16.
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+#ifdef SIGNED
+layout(set = 0, binding = 1) readonly buffer POOLED { uint pooled[]; };
+layout(set = 0, binding = 2) buffer SC { uint score[]; };
+#define KEY(i) unpackHalf2x16(pooled[(i) >> 1u])[(i) & 1u]
+#define SCORE_BITS(i) score[i]
+#else
 layout(set = 0, binding = 1) readonly buffer POOLED { float pooled[]; };
 layout(set = 0, binding = 2) buffer SC { float score[]; };
+#define KEY(i) pooled[i]
+#define SCORE_BITS(i) floatBitsToUint(score[i])
+#endif
+#if defined(SIGNED) && defined(SCORE)
+layout(set = 0, binding = 3) readonly buffer WT { float weight[]; };
+#define HEAD_SCALE(h) (weight[(pc.tok_off + gl_WorkGroupID.x) * pc.n_heads + (h)] * pc.wscale)
+#else
 layout(set = 0, binding = 3) writeonly buffer IDS { uint ids[]; };
+#define HEAD_SCALE(h) pc.wscale
+#endif
 layout(set = 0, binding = 4) writeonly buffer CNT { uint cnt[]; };
 layout(push_constant) uniform PC {
     uint pos0;
@@ -34,6 +51,16 @@ shared float sq[1024];   // this token's q (n_heads * dim <= 1024, checked on th
 
 #ifdef SCORE
 #define SCORE_BLOCKS 64u
+#ifdef SIGNED
+// Unsigned order of the keys = order of the floats, negative ones included.
+uint order_key(float s) {
+    uint u = floatBitsToUint(s);
+    return (u >> 31u) != 0u ? ~u : (u | 0x80000000u);
+}
+#define PUT_SCORE(i, s) score[i] = order_key(s)
+#else
+#define PUT_SCORE(i, s) score[i] = s
+#endif
 void main() {
     uint t = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
@@ -56,22 +83,22 @@ void main() {
     for (uint b = b0 + gl_SubgroupID; b < b1; b += gl_NumSubgroups) {
         float s = 0.0;
         if (sg == 64u) {
-            float p0 = pooled[b * 128u + lane];
-            float p1 = pooled[b * 128u + lane + 64u];
+            float p0 = KEY(b * 128u + lane);
+            float p1 = KEY(b * 128u + lane + 64u);
             for (uint h = 0u; h < 4u; h++) {
                 float part = qreg[h][0] * p0 + qreg[h][1] * p1;
-                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+                s += max(subgroupAdd(part), 0.0) * HEAD_SCALE(h);
             }
         } else {
             float p[4];
-            for (uint j = 0u; j < 4u; j++) p[j] = (j * sg < 128u) ? pooled[b * 128u + lane + sg * j] : 0.0;
+            for (uint j = 0u; j < 4u; j++) p[j] = (j * sg < 128u) ? KEY(b * 128u + lane + sg * j) : 0.0;
             for (uint h = 0u; h < 4u; h++) {
                 float part = 0.0;
                 for (uint j = 0u; j < 4u; j++) part += qreg[h][j] * p[j];
-                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+                s += max(subgroupAdd(part), 0.0) * HEAD_SCALE(h);
             }
         }
-        if (lane == 0u) score[t * pc.stride + b] = s;
+        if (lane == 0u) PUT_SCORE(t * pc.stride + b, s);
     }
 #else
     for (uint i = tid; i < pc.n_heads * pc.dim; i += 256u) sq[i] = q[qbase + i];
@@ -82,14 +109,14 @@ void main() {
         float part[8];
         for (uint h = 0u; h < 8u; h++) part[h] = 0.0;
         for (uint k = lane; k < pc.dim; k += gl_SubgroupSize) {
-            float p = pooled[b * pc.dim + k];
+            float p = KEY(b * pc.dim + k);
             for (uint h = 0u; h < 8u; h++)
                 if (h < pc.n_heads) part[h] += sq[h * pc.dim + k] * p;
         }
         float s = 0.0;
         for (uint h = 0u; h < 8u; h++)
-            if (h < pc.n_heads) s += max(subgroupAdd(part[h]), 0.0) * pc.wscale;
-        if (lane == 0u) score[t * pc.stride + b] = s;
+            if (h < pc.n_heads) s += max(subgroupAdd(part[h]), 0.0) * HEAD_SCALE(h);
+        if (lane == 0u) PUT_SCORE(t * pc.stride + b, s);
     }
 #endif
 }
@@ -113,7 +140,7 @@ void main() {
         hist[tid] = 0u;
         barrier();
         for (uint b = tid; b < nv; b += 256u) {
-            uint kb = floatBitsToUint(score[t * pc.stride + b]);
+            uint kb = SCORE_BITS(t * pc.stride + b);
             if (pass == 0u || (kb >> (shift + 8u)) == prefix) atomicAdd(hist[(kb >> shift) & 255u], 1u);
         }
         barrier();
@@ -141,7 +168,7 @@ void main() {
     uint ngt = 0u;
     uint neq = 0u;
     for (uint b = b0; b < b1; b++) {
-        uint kb = floatBitsToUint(score[t * pc.stride + b]);
+        uint kb = SCORE_BITS(t * pc.stride + b);
         ngt += (kb > key) ? 1u : 0u;
         neq += (kb == key) ? 1u : 0u;
     }
@@ -166,7 +193,7 @@ void main() {
     uint eslot = total_gt + eq_before;
     uint eq_taken = eq_before;
     for (uint b = b0; b < b1; b++) {
-        uint kb = floatBitsToUint(score[t * pc.stride + b]);
+        uint kb = SCORE_BITS(t * pc.stride + b);
         if (kb > key) {
             ids[(pc.tok_off + t) * pc.top + gslot] = b;
             gslot++;
