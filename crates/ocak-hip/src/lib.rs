@@ -1221,7 +1221,7 @@ mod tests {
         let kernels = HipKernels::compile(&ctx).unwrap();
         let stream = ctx.create_stream().unwrap();
         let mut rng = Lcg(0x6b61);
-        for (k, m) in [(2048usize, 512usize), (4096, 2048)] {
+        for (k, m) in [(256usize, 8192usize), (512, 2048), (2048, 512), (4096, 2048)] {
             let w = rand_weights(GgmlType::Q6K, k, m, &mut rng);
             let bw = ctx.buffer_from_slice(&w).unwrap();
             let x: Vec<f32> = (0..4 * k).map(|_| rng.f()).collect();
