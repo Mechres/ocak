@@ -247,19 +247,25 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Body(req): Body
     if needs_tokenizer && tok.is_none() {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, "could not read the model's tokenizer");
     }
-    let jobs = asked.into_iter().map(|p| -> Result<Job, String> {
+    let jobs = asked.into_iter().map(|p| -> Result<(Job, String), String> {
         let (text, marked) = match (p, &tok) {
             (Prompt::Text(t), _) => (t, false),
             (Prompt::Tokens(ids), Some(tok)) => (tokens_text(tok, &ids)?, true),
             (Prompt::Tokens(_), None) => return Err("no tokenizer".into()),
         };
+        // What a reply begins with: the prompt without the markers for a suffix.
+        let echo = match req.echo {
+            true => plain(&text),
+            false => String::new(),
+        };
         let mut stop = req.stop.clone();
         let Some(tok) = tok.as_ref().filter(|_| !req.suffix.is_empty()) else {
-            return Ok(Job {
+            let job = Job {
                 prompt: text,
                 marked,
                 stop,
-            });
+            };
+            return Ok((job, echo));
         };
         let gap = Gap {
             prefix: &text,
@@ -269,24 +275,17 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Body(req): Body
         };
         let (prompt, ends) = ocak_tok::fim::prompt(tok, &gap).ok_or(NO_FIM)?;
         stop.extend(ends);
-        Ok(Job {
+        let job = Job {
             prompt,
             marked: true,
             stop,
-        })
+        };
+        Ok((job, echo))
     });
     let jobs = match jobs.collect::<Result<Vec<_>, _>>() {
         Ok(j) => j,
         Err(e) => return bad(e),
     };
-    // What a reply begins with.
-    let echoes: Vec<String> = jobs
-        .iter()
-        .map(|j| match req.echo {
-            true => plain(&j.prompt),
-            false => String::new(),
-        })
-        .collect();
     if let Err(e) = st.ensure_native(&entry).await {
         return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -296,7 +295,7 @@ pub(crate) async fn completions(State(st): State<Arc<AppState>>, Body(req): Body
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o["include_usage"] == true);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(1024);
     let mut replies = Vec::with_capacity(jobs.len() * n);
-    for (i, (job, echo)) in jobs.iter().zip(&echoes).enumerate() {
+    for (i, (job, echo)) in jobs.iter().enumerate() {
         for k in 0..n {
             let mut s = sampler.clone();
             if s.seed != 0 {
