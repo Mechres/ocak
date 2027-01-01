@@ -672,6 +672,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 thinking: None,
                 images: Vec::new(),
                 hiddens: None,
+                call_token: None,
             };
             let res = eng.generate(&req, |_, piece| printer.push(piece))?;
             printer.finish();
@@ -886,6 +887,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                     thinking: None,
                     images: Vec::new(),
                     hiddens: None,
+                    call_token: None,
                 },
                 |_, _| true,
             )?;
@@ -1222,6 +1224,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                             thinking: None,
                             images: Vec::new(),
                             hiddens: None,
+                            call_token: None,
                         },
                         |_, _| true,
                     )?;
@@ -1338,6 +1341,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                         thinking: None,
                         images: Vec::new(),
                         hiddens: None,
+                        call_token: None,
                     },
                     |_, _| true,
                 )?;

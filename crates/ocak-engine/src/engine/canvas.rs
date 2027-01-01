@@ -97,7 +97,7 @@ impl NativeEngine {
                 }
                 tokens.push(tok);
                 gen_tokens.push(tok);
-                let (out, stop) = stopf.push(&detok.push(self.tokenizer.token_bytes_ref(tok)));
+                let (out, stop) = stopf.push(&detok.push_token(tok, self.tokenizer.token_bytes_ref(tok)));
                 full_text.push_str(&out);
                 if stop {
                     finish = FinishReason::Stop;

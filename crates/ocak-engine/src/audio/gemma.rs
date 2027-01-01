@@ -733,6 +733,7 @@ mod tests {
             thinking: None,
             images: vec![clip.clone()],
             hiddens: None,
+            call_token: None,
         };
         let res = eng.generate(&req, |_, _| true).unwrap();
         eprintln!(

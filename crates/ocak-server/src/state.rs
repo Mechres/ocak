@@ -85,6 +85,8 @@ pub(crate) struct ModelTemplate {
     /// See `ocak_tok::template::empty_think_block`.
     pub(crate) empty_think_block: bool,
     pub(crate) tool_dialect: Option<crate::tools::ToolDialect>,
+    /// See `ToolDialect::call_token`.
+    pub(crate) call_token: Option<u32>,
     /// The context length the model was last loaded with (the engine clamps it to the free VRAM).
     pub(crate) max_ctx: usize,
 }
@@ -98,6 +100,7 @@ impl ModelTemplate {
             can_skip_think: ocak_tok::template::can_skip_think(text),
             empty_think_block: ocak_tok::template::empty_think_block(text),
             tool_dialect: crate::tools::ToolDialect::from_template(text),
+            call_token: crate::tools::ToolDialect::call_token(tok),
             max_ctx,
         }
     }
@@ -1203,6 +1206,13 @@ impl AppState {
             .get(id)
             .and_then(|t| t.tool_dialect)
             .unwrap_or_else(|| crate::tools::ToolDialect::for_model(fam, arch))
+    }
+
+    /// The token that opens the tool calls of model `id`, when only that token starts a call (see `call_guard`).
+    pub(crate) fn call_token_for(&self, id: &str, dialect: crate::tools::ToolDialect) -> Option<u32> {
+        use crate::tools::ToolDialect::{Gemma4, Qwen4};
+        let token = self.templates.read().unwrap().get(id).and_then(|t| t.call_token);
+        token.filter(|_| matches!(dialect, Gemma4 | Qwen4))
     }
 
     /// The context length `id` was last loaded with, or 0 when it never was. Per model, unlike `active_max_ctx`, which

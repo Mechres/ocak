@@ -33,6 +33,7 @@ fn req(prompt: &str) -> GenRequest {
         thinking: None,
         images: Vec::new(),
         hiddens: None,
+        call_token: None,
     }
 }
 

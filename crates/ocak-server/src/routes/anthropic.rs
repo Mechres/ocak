@@ -267,6 +267,11 @@ pub(crate) async fn anthropic_messages(
         }
     }
     let input_tokens = input_tokens.unwrap_or(0);
+    // A forced call begins in the prompt or under a grammar.
+    let call_token = st
+        .call_token_for(&entry.id, dialect)
+        .filter(|_| has_tools && call_prefix.is_empty() && forced_call.is_none());
+    let marked = call_token.is_some();
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
@@ -287,6 +292,7 @@ pub(crate) async fn anthropic_messages(
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
         hiddens: None,
+        call_token,
     };
     let msg_id = format!("msg_{}", Uuid::new_v4().simple());
     // Opaque `signature` for thinking blocks: clients echo it back unchanged; ocak never needs
@@ -326,7 +332,7 @@ pub(crate) async fn anthropic_messages(
                 (None, None) => reasoning::StreamReasoningSplitter::new(started_in_think),
             };
             let mut gate = if call_prefix.is_empty() {
-                tools::ToolCallGate::new(has_tools, dialect)
+                tools::ToolCallGate::new(has_tools, dialect, marked)
             } else {
                 tools::ToolCallGate::in_call()
             };
@@ -344,6 +350,7 @@ pub(crate) async fn anthropic_messages(
                     continue;
                 }
                 let (r_delta, c_delta) = splitter.push(&piece);
+                let r_delta = tools::plain(&r_delta);
                 // With tools, text streams up to a `<tool_call>` tag; calls are parsed at the end.
                 let c_delta = gate.push(&c_delta);
                 if !r_delta.is_empty() {
@@ -422,6 +429,7 @@ pub(crate) async fn anthropic_messages(
                         _ => "end_turn",
                     };
                     let (r_tail, c_tail) = splitter.flush();
+                    let r_tail = tools::plain(&r_tail);
                     let mut c_tail = gate.push(&c_tail);
                     c_tail.push_str(&gate.flush());
                     if !r_tail.is_empty() {
@@ -475,7 +483,7 @@ pub(crate) async fn anthropic_messages(
                     }
                     if has_tools {
                         let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                        let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_", dialect, &tool_defs);
+                        let (clean, calls) = tools::parse_reply(&answer, marked, "toolu_", dialect, &tool_defs);
                         let mut idx = if cur_block_kind.is_some() { cur_block_idx + 1 } else { 0 };
                         // Text after the calls (or a malformed call kept as text) was not streamed.
                         let rest = gate.unstreamed(&clean);
@@ -568,11 +576,11 @@ pub(crate) async fn anthropic_messages(
             };
             let (r_opt, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
             let mut blocks = Vec::new();
-            if let Some(r_txt) = r_opt {
+            if let Some(r_txt) = r_opt.map(|r| tools::plain(&r)) {
                 blocks.push(json!({ "type": "thinking", "thinking": r_txt, "signature": signature }));
             }
             let stop_reason = if has_tools {
-                let (clean, calls) = tools::parse_tool_calls(&answer, "toolu_", dialect, &tool_defs);
+                let (clean, calls) = tools::parse_reply(&answer, marked, "toolu_", dialect, &tool_defs);
                 if !calls.is_empty() {
                     if !clean.is_empty() {
                         blocks.push(json!({ "type": "text", "text": clean }));
@@ -582,7 +590,7 @@ pub(crate) async fn anthropic_messages(
                     }
                     "tool_use"
                 } else {
-                    blocks.push(json!({ "type": "text", "text": answer }));
+                    blocks.push(json!({ "type": "text", "text": tools::plain(&answer) }));
                     default_stop
                 }
             } else {

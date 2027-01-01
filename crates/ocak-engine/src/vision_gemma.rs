@@ -1197,6 +1197,7 @@ mod tests {
                 thinking: None,
                 images: vec![img.clone()],
                 hiddens: None,
+                call_token: None,
             };
             let t1 = std::time::Instant::now();
             let res = eng.generate(&req, |_, _| true).unwrap();

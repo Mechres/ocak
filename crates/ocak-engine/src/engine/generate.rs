@@ -675,7 +675,7 @@ impl NativeEngine {
             prompt_ms,
             t_dec: Instant::now(),
             sampler,
-            detok: IncrementalDetokenizer::new(),
+            detok: IncrementalDetokenizer::marking(req.call_token),
             json_g,
             think_gov,
             stopf: StopFilter::new(&req.stop),
@@ -873,7 +873,7 @@ impl NativeEngine {
             if let Some(jg) = &mut json_g {
                 jg.observe(next_tok, bytes);
             }
-            let piece = detok.push(bytes);
+            let piece = detok.push_token(next_tok, bytes);
             gen_tokens.push(next_tok);
             stat_n += 1;
             stat_total += 1;
@@ -1200,7 +1200,7 @@ impl NativeEngine {
                                 if let Some(jg) = &mut json_g {
                                     jg.observe(dt, b2);
                                 }
-                                let p2 = detok.push(b2);
+                                let p2 = detok.push_token(dt, b2);
                                 gen_tokens.push(dt);
                                 stat_n += 1;
                                 stat_total += 1;
@@ -1422,7 +1422,7 @@ impl NativeEngine {
                                     if let Some(jg) = &mut json_g {
                                         jg.observe(dt, b2);
                                     }
-                                    let p2 = detok.push(b2);
+                                    let p2 = detok.push_token(dt, b2);
                                     gen_tokens.push(dt);
                                     stat_n += 1;
                                     stat_total += 1;
@@ -1521,7 +1521,7 @@ impl NativeEngine {
                                 if let Some(jg) = &mut json_g {
                                     jg.observe(dt, b2);
                                 }
-                                let p2 = detok.push(b2);
+                                let p2 = detok.push_token(dt, b2);
                                 gen_tokens.push(dt);
                                 stat_n += 1;
                                 stat_total += 1;

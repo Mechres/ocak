@@ -94,6 +94,7 @@ fn main() {
         thinking: None,
         images: vec![std::sync::Arc::new(emb)],
         hiddens: None,
+        call_token: None,
     };
     let t1 = std::time::Instant::now();
     let mut text = String::new();

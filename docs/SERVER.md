@@ -363,7 +363,8 @@ routes, `thinking` blocks on `/v1/messages`.
 
 **Tool calling.** OpenAI `tools` / `tool_calls` and Anthropic `tools` / `tool_use` are supported
 in both streaming and non-streaming mode. While a reply is streamed, text is sent as it is
-generated; tool calls follow when the model emits them. `tool_choice`:
+generated; tool calls follow when the model emits them. With Gemma 4, Qwen4, LFM3 and Nemotron 3 a call has to start with the
+model's own tool token: an example of a call that the model only quotes stays text. `tool_choice`:
 - `"auto"` (default): the model decides.
 - `"none"`: tools are left out of the prompt.
 - `"required"` / `{"type": "any"}`: the reply is started as a tool call, the model picks the tool.

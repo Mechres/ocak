@@ -1,4 +1,5 @@
 //! Native OpenAI & Anthropic tool-calling prompt injection and `<tool_call>` parser.
+pub(crate) use crate::call_guard::plain;
 use ocak_tok::{ChatMessage, TemplateFamily, ToolCallMsg};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -141,6 +142,14 @@ impl ToolDialect {
             Self::ArgKey => "<tool_call",
             _ => "<tool_call>",
         }
+    }
+
+    /// The token of Gemma 4's or Qwen4's opening tag, if the vocabulary has it as one.
+    pub(crate) fn call_token(tok: &ocak_tok::Tokenizer) -> Option<u32> {
+        [Self::Gemma4, Self::Qwen4]
+            .iter()
+            .filter_map(|d| tok.token_id(d.open_tag()))
+            .find(|&id| tok.is_special(id))
     }
 
     /// Dialects whose history is kept as structured messages for the model's own renderer.
@@ -933,13 +942,16 @@ fn drop_empty_fences(text: &str) -> String {
 /// be the start of the tag is held back, nothing after the tag is streamed (tool calls are parsed
 /// from the full text at the end). Without tools it passes everything through.
 pub struct ToolCallGate {
+    guard: crate::call_guard::CallGuard,
     filter: Option<ocak_engine::stop::StopFilter>,
     streamed: String,
 }
 
 impl ToolCallGate {
-    pub fn new(has_tools: bool, dialect: ToolDialect) -> Self {
+    /// `marked`: the request has a `call_token`.
+    pub fn new(has_tools: bool, dialect: ToolDialect, marked: bool) -> Self {
         Self {
+            guard: crate::call_guard::CallGuard::new(marked, dialect),
             filter: has_tools.then(|| {
                 // The Qwen XML parser also accepts a bare `<function=` block (models drop the wrapper), so streaming
                 // must stop there too or the call goes out as text before the parsed call.
@@ -965,6 +977,7 @@ impl ToolCallGate {
         let mut f = ocak_engine::stop::StopFilter::new(&["<tool_call>".to_string()]);
         let _ = f.push("<tool_call>");
         Self {
+            guard: crate::call_guard::CallGuard::new(false, ToolDialect::Hermes),
             filter: Some(f),
             streamed: String::new(),
         }
@@ -973,7 +986,7 @@ impl ToolCallGate {
     /// Text of `delta` that may be streamed now.
     pub fn push(&mut self, delta: &str) -> String {
         let out = match &mut self.filter {
-            Some(f) => f.push(delta).0,
+            Some(f) => plain(&f.push(&self.guard.push(delta)).0),
             None => return delta.to_string(),
         };
         self.streamed.push_str(&out);
@@ -982,7 +995,9 @@ impl ToolCallGate {
 
     /// End of generation: held-back text that turned out not to be a tag.
     pub fn flush(&mut self) -> String {
-        let out = self.filter.as_mut().map(|f| f.flush()).unwrap_or_default();
+        let held = self.guard.flush();
+        let out = self.filter.as_mut().map(|f| f.push(&held).0 + &f.flush()).unwrap_or_default();
+        let out = plain(&out);
         self.streamed.push_str(&out);
         out
     }
@@ -2075,6 +2090,15 @@ fn enforce_strict_calls(calls: &mut [ParsedToolCall], tools: &[ToolDef]) {
 
 /// Parses the tool calls of a model reply written in `dialect`, returning `(remaining_text, calls)`.
 /// `tools` are the request's tool definitions (used to type Xing's untyped parameter text and enforce `strict: true`).
+/// `parse_tool_calls` for a reply as the engine wrote it. `marked`: the request had a `call_token`, so a call spelled in
+/// ordinary tokens is text.
+pub fn parse_reply(text: &str, marked: bool, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
+    let mut guard = crate::call_guard::CallGuard::new(marked, dialect);
+    let text = guard.push(text) + &guard.flush();
+    let (clean, calls) = parse_tool_calls(&text, id_prefix, dialect, tools);
+    (plain(&clean), calls)
+}
+
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
     let (clean, mut calls) = match dialect {
         ToolDialect::Hermes | ToolDialect::Granite => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
@@ -2225,7 +2249,7 @@ mod tests {
 
     #[test]
     fn gate_holds_back_a_bare_qwen_xml_call() {
-        let mut g = ToolCallGate::new(true, ToolDialect::QwenXml);
+        let mut g = ToolCallGate::new(true, ToolDialect::QwenXml, false);
         let mut out = String::new();
         for piece in ["Sure.", "\n<func", "tion=bash>\n<parameter=command>\nls\n</parameter>\n</function>"] {
             out.push_str(&g.push(piece));
@@ -2269,7 +2293,7 @@ mod tests {
             let (clean, calls) = parse_tool_calls(&t, "call_", ToolDialect::MiniCpm5, &tools);
             assert_eq!((clean, calls.len()), (t, 0));
         }
-        let mut g = ToolCallGate::new(true, ToolDialect::MiniCpm5);
+        let mut g = ToolCallGate::new(true, ToolDialect::MiniCpm5, false);
         assert_eq!(g.push(r#"{"na"#) + &g.push(&raw[4..]) + &g.flush(), "");
     }
 
@@ -2440,7 +2464,7 @@ mod tests {
 
     #[test]
     fn tool_call_gate_streams_text_before_the_tag_only() {
-        let mut g = ToolCallGate::new(true, ToolDialect::Hermes);
+        let mut g = ToolCallGate::new(true, ToolDialect::Hermes, false);
         let mut out = String::new();
         for p in ["Let me check.", " <tool", "_call>{\"name\": \"f\"", "}</tool_call>"] {
             out.push_str(&g.push(p));
@@ -2759,7 +2783,7 @@ mod tests {
         let bad = "<|tool_call>call:tool_call:bash:{\"command\":\"ls\"}<tool_call|>";
         assert!(parse_tool_calls(bad, "call_", ToolDialect::Gemma4, &[]).1.is_empty());
         // The stream gate stops at the opening tag and holds back a partial one.
-        let mut g = ToolCallGate::new(true, ToolDialect::Gemma4);
+        let mut g = ToolCallGate::new(true, ToolDialect::Gemma4, false);
         let mut out = String::new();
         for p in ["Let me look. <|tool", "_call>call:ls{}", "<tool_call|>"] {
             out.push_str(&g.push(p));
@@ -2982,7 +3006,7 @@ mod tests {
         let (clean, calls) = parse_tool_calls(text, "call_", ToolDialect::Zyphra, &[]);
         assert_eq!((clean.as_str(), calls.len()), ("I will look.", 1));
         assert_eq!((calls[0].name.as_str(), &calls[0].arguments["command"]), ("bash", &json!("ls -la")));
-        let mut gate = ToolCallGate::new(true, ToolDialect::Zyphra);
+        let mut gate = ToolCallGate::new(true, ToolDialect::Zyphra, false);
         assert_eq!(gate.push(text), "I will look.\n\n");
     }
 
@@ -3011,7 +3035,7 @@ mod tests {
             let (clean, calls) = parse_tool_calls(&text, "c", ToolDialect::Hermes, &[]);
             assert_eq!((clean.as_str(), calls.is_empty()), (want, false), "{text}");
             // The stream, one character at a time, sends the same text.
-            let mut gate = ToolCallGate::new(true, ToolDialect::Hermes);
+            let mut gate = ToolCallGate::new(true, ToolDialect::Hermes, false);
             let mut sent: String = text.chars().map(|ch| gate.push(&ch.to_string())).collect();
             sent += &gate.flush();
             sent += gate.unstreamed(&clean);

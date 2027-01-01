@@ -609,7 +609,7 @@ impl NativeEngine {
             pager_epoch: self.pager_epoch,
             logits: self.exec.logits().to_vec(),
             sampler,
-            detok: IncrementalDetokenizer::new(),
+            detok: IncrementalDetokenizer::marking(req.call_token),
             json_g,
             think_gov,
             gen_tokens: Vec::new(),
@@ -706,7 +706,7 @@ impl NativeEngine {
             if let Some(jg) = &mut s.json_g {
                 jg.observe(next_tok, bytes);
             }
-            let piece = s.detok.push(bytes);
+            let piece = s.detok.push_token(next_tok, bytes);
             s.gen_tokens.push(next_tok);
             s.tokens.push(next_tok);
             let (emit, stopped) = s.stopf.push(&piece);
@@ -1087,7 +1087,7 @@ impl NativeEngine {
             if let Some(jg) = &mut s.json_g {
                 jg.observe(dt, b2);
             }
-            let p2 = s.detok.push(b2);
+            let p2 = s.detok.push_token(dt, b2);
             s.gen_tokens.push(dt);
             s.tokens.push(dt);
             let (emit, stopped) = s.stopf.push(&p2);

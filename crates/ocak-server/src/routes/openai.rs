@@ -577,6 +577,11 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
         }
         None => (None, None),
     };
+    // A forced call begins in the prompt or under a grammar.
+    let call_token = st
+        .call_token_for(&entry.id, dialect)
+        .filter(|_| has_tools && call_prefix.is_empty() && forced_call.is_none());
+    let marked = call_token.is_some();
     let greq = GenRequest {
         prompt: prompt.into(),
         parse_special: true,
@@ -600,6 +605,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
             .map(|m| ThinkingCfg { max_tokens: m }),
         images,
         hiddens,
+        call_token,
     };
 
     if req.stream {
@@ -628,7 +634,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 (None, None) => reasoning::StreamReasoningSplitter::new(started_in_think),
             };
             let mut gate = if call_prefix.is_empty() {
-                tools::ToolCallGate::new(has_tools, dialect)
+                tools::ToolCallGate::new(has_tools, dialect, marked)
             } else {
                 tools::ToolCallGate::in_call()
             };
@@ -673,6 +679,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                     return;
                 }
                 let (r_delta, c_delta) = splitter.push(&piece);
+                let r_delta = tools::plain(&r_delta);
                 let c_delta = gate.push(&c_delta);
                 if !r_delta.is_empty() {
                     let chunk = delta_chunk(&id, created, &model_id, true, &r_delta);
@@ -692,6 +699,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 lps.push(l);
             }
             let (r_tail, c_tail) = splitter.flush();
+            let r_tail = tools::plain(&r_tail);
             let mut c_tail = gate.push(&c_tail);
             c_tail.push_str(&gate.flush());
             if !r_tail.is_empty() {
@@ -734,7 +742,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 });
                 if has_tools {
                     let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                    let (clean, calls) = tools::parse_tool_calls(&answer, "call_", dialect, &tool_defs);
+                    let (clean, calls) = tools::parse_reply(&answer, marked, "call_", dialect, &tool_defs);
                     // Text after the first tool call (or of a malformed one) was not streamed.
                     let rest = gate.unstreamed(&clean);
                     if !rest.is_empty() {
@@ -882,7 +890,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let build_choice = |index: usize, gr: &ocak_engine::GenResult| -> Value {
         let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
         let (mut msg_obj, finish_reason) = if has_tools {
-            let (clean, calls) = tools::parse_tool_calls(&answer_text, "call_", dialect, &tool_defs);
+            let (clean, calls) = tools::parse_reply(&answer_text, marked, "call_", dialect, &tool_defs);
             if !calls.is_empty() {
                 let tc_json: Vec<Value> = calls
                     .iter()
@@ -901,7 +909,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 )
             } else {
                 (
-                    json!({ "role": "assistant", "content": answer_text }),
+                    json!({ "role": "assistant", "content": tools::plain(&answer_text) }),
                     json!(match gr.finish_reason {
                         FinishReason::Length => "length",
                         FinishReason::Stop | FinishReason::Cancelled => "stop",
@@ -917,7 +925,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 }),
             )
         };
-        if let Some(r_txt) = reasoning_opt {
+        if let Some(r_txt) = reasoning_opt.map(|r| tools::plain(&r)) {
             if let Some(obj) = msg_obj.as_object_mut() {
                 obj.insert("reasoning_content".into(), json!(r_txt));
             }

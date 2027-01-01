@@ -2,6 +2,7 @@
 //! Prometheus `/metrics`, Admin SSE, embedded `/ui`, and RX 6700 XT WarmSleep watchdog.
 pub mod batch;
 mod body;
+mod call_guard;
 mod documents;
 mod hf;
 pub mod oneshot;
