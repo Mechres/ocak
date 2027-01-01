@@ -1268,6 +1268,59 @@ mod tests {
     }
 
     #[test]
+    fn hip_qmv_q8_k_batch_matches_single_bitwise() {
+        let Some((_g, ctx)) = try_ctx() else { return };
+        let kernels = HipKernels::compile(&ctx).unwrap();
+        let stream = ctx.create_stream().unwrap();
+        let mut rng = Lcg(0x8b72);
+        for (gty, hty) in [(GgmlType::Q8_0, HipWType::Q8_0), (GgmlType::Q5K, HipWType::Q5K)] {
+            for (k, m) in [(512usize, 2048usize), (2048, 512)] {
+                let w = rand_weights(gty, k, m, &mut rng);
+                let bw = ctx.buffer_from_slice(&w).unwrap();
+                let x: Vec<f32> = (0..4 * k).map(|_| rng.f()).collect();
+                let bx = ctx.buffer_from_slice(&x).unwrap();
+                let bxq = ctx.alloc_buffer(4 * k).unwrap();
+                let bxsc = ctx.alloc_buffer(4 * (k / 32) * 16).unwrap();
+                kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (4 * k / 32) as u32).unwrap();
+                for batch in 2usize..=3 {
+                    let yb = ctx.alloc_buffer(batch * m * 4).unwrap();
+                    kernels
+                        .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &yb, k as u32, m as u32, batch as u32)
+                        .unwrap();
+                    let mut ys = Vec::new();
+                    for t in 0..batch {
+                        let y1 = ctx.alloc_buffer(m * 4).unwrap();
+                        let xt = bx.sub_buffer(t * k * 4, k * 4).unwrap();
+                        let xqt = bxq.sub_buffer(t * k, k).unwrap();
+                        let xsct = bxsc.sub_buffer(t * (k / 32) * 16, (k / 32) * 16).unwrap();
+                        kernels
+                            .qmv(hty, &stream, &bw, &xt, &xqt, &xsct, &y1, k as u32, m as u32, 1)
+                            .unwrap();
+                        stream.synchronize().unwrap();
+                        let mut v = vec![0f32; m];
+                        y1.download(bytemuck::cast_slice_mut(&mut v)).unwrap();
+                        ys.push(v);
+                    }
+                    stream.synchronize().unwrap();
+                    let mut vb = vec![0f32; batch * m];
+                    yb.download(bytemuck::cast_slice_mut(&mut vb)).unwrap();
+                    for t in 0..batch {
+                        for i in 0..m {
+                            assert_eq!(
+                                vb[t * m + i].to_bits(),
+                                ys[t][i].to_bits(),
+                                "{gty:?} k={k} m={m} batch={batch} t={t} row={i}: batched {} vs single {}",
+                                vb[t * m + i],
+                                ys[t][i]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn hip_qmv_float_batch1_matches_reference_bitwise() {
         let Some((_g, ctx)) = try_ctx() else { return };
         let kernels = HipKernels::compile(&ctx).unwrap();

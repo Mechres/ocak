@@ -1404,7 +1404,7 @@ void NAME( \
     u32 k, u32 m, u32 row_bytes \
 ) { \
     u32 tid = threadIdx.x; \
-    u32 row = blockIdx.x * 4u + threadIdx.y; \
+    u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
     float acc[B]; \
     _Pragma("unroll") \
     for (u32 t = 0; t < B; t++) acc[t] = 0.0f; \
@@ -1445,7 +1445,7 @@ void NAME( \
     u32 k, u32 m, u32 row_bytes \
 ) { \
     u32 tid = threadIdx.x; \
-    u32 row = blockIdx.x * 4u + threadIdx.y; \
+    u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
     float acc[B]; \
     _Pragma("unroll") \
     for (u32 t = 0; t < B; t++) acc[t] = 0.0f; \
@@ -1488,7 +1488,7 @@ void NAME( \
     u32 k, u32 m, u32 row_bytes \
 ) { \
     u32 tid = threadIdx.x; \
-    u32 row = blockIdx.x * 4u + threadIdx.y; \
+    u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
     float acc[B]; \
     _Pragma("unroll") \
     for (u32 t = 0; t < B; t++) acc[t] = 0.0f; \
@@ -2881,6 +2881,18 @@ DEFINE_QMM_NOMIN(qmm_q2_0, dqi8_q2_0)
 
 /// Whether the opt-in wide 256-thread/row BF16 matvec is enabled (`OCAK_HIP_QMV_BF16_WG=1`).
 /// Off by default because its reduction tree is not bitwise-identical to the exact 32-lane path.
+/// Rows per workgroup for batch-2/3 qmv kernels; `OCAK_HIP_QMV_ROWS` overrides (1..=4, default 2).
+fn qmv_batch_rows() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_HIP_QMV_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (1..=4).contains(v))
+            .unwrap_or(2)
+    })
+}
+
 /// True when batch-2/3 matvecs with k<=512 use the 8/16-lane subwarp kernels
 /// (`OCAK_HIP_QMV_BATCH_SW=0` restores the full-warp ones).
 fn qmv_batch_subwarp_enabled() -> bool {
@@ -3541,10 +3553,10 @@ impl HipKernels {
                 (2, HipWType::Q4_1) => self.launch_qmv1(&self.qmv2_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q5_0) => self.launch_qmv1(&self.qmv2_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q5_1) => self.launch_qmv1(&self.qmv2_q5_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (2, HipWType::Q8_0) => self.launch_qmv1(&self.qmv2_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (2, HipWType::Q8_0) => self.launch_qmv_batch(&self.qmv2_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q4K) => self.launch_qmv1(&self.qmv2_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (2, HipWType::Q5K) => self.launch_qmv1(&self.qmv2_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (2, HipWType::Q6K) => self.launch_qmv1(&self.qmv2_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (2, HipWType::Q5K) => self.launch_qmv_batch(&self.qmv2_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (2, HipWType::Q6K) => self.launch_qmv_batch(&self.qmv2_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q2K) => self.launch_qmv1(&self.qmv2_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::Q3K) => self.launch_qmv1(&self.qmv2_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (2, HipWType::NVFP4) => self.launch_qmv1(&self.qmv2_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -3555,10 +3567,10 @@ impl HipKernels {
                 (3, HipWType::Q4_1) => self.launch_qmv1(&self.qmv3_q4_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q5_0) => self.launch_qmv1(&self.qmv3_q5_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q5_1) => self.launch_qmv1(&self.qmv3_q5_1, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (3, HipWType::Q8_0) => self.launch_qmv1(&self.qmv3_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (3, HipWType::Q8_0) => self.launch_qmv_batch(&self.qmv3_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q4K) => self.launch_qmv1(&self.qmv3_q4_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (3, HipWType::Q5K) => self.launch_qmv1(&self.qmv3_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                (3, HipWType::Q6K) => self.launch_qmv1(&self.qmv3_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (3, HipWType::Q5K) => self.launch_qmv_batch(&self.qmv3_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (3, HipWType::Q6K) => self.launch_qmv_batch(&self.qmv3_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q2K) => self.launch_qmv1(&self.qmv3_q2_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::Q3K) => self.launch_qmv1(&self.qmv3_q3_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 (3, HipWType::NVFP4) => self.launch_qmv1(&self.qmv3_nvfp4, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
@@ -4107,6 +4119,38 @@ impl HipKernels {
         ];
         let rows_per_block = 128 / group;
         unsafe { func.launch(stream, (m.div_ceil(rows_per_block), 1, 1), (32, 4, 1), 0, &mut params) }
+    }
+
+    fn launch_qmv_batch(
+        &self,
+        func: &HipFunction,
+        stream: &HipStream,
+        w: &HipBuffer,
+        xq: &HipBuffer,
+        xsc: &HipBuffer,
+        y: &HipBuffer,
+        k: u32,
+        m: u32,
+        row_bytes: u32,
+    ) -> Result<(), HipError> {
+        let rows = qmv_batch_rows();
+        let mut wp = w.as_device_ptr();
+        let mut qp = xq.as_device_ptr();
+        let mut sp = xsc.as_device_ptr();
+        let mut yp = y.as_device_ptr();
+        let mut k = k;
+        let mut m = m;
+        let mut rb = row_bytes;
+        let mut params: [*mut c_void; 7] = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut qp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut k as *mut _ as *mut c_void,
+            &mut m as *mut _ as *mut c_void,
+            &mut rb as *mut _ as *mut c_void,
+        ];
+        unsafe { func.launch(stream, (m.div_ceil(rows), 1, 1), (32, rows, 1), 0, &mut params) }
     }
 
     fn launch_qmv(
