@@ -7,7 +7,7 @@
 //! (`#/$defs/..`, `#/definitions/..`, to a bounded depth), `nullable`, an `allOf` of one schema, `pattern`, `format`,
 //! `minLength` / `maxLength` and the bounds of numbers (see `text`). Unknown keywords are ignored; objects never gain
 //! properties the schema does not declare. An object schema without `properties` accepts any JSON object (nested to a
-//! bounded depth), or one with values as `additionalProperties` says.
+//! bounded depth), or one with values as `additionalProperties` says (any values where that schema is recursive).
 use crate::Tokenizer;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -216,6 +216,47 @@ impl<'a> Compiler<'a> {
         Ok(cur)
     }
 
+    /// The schemas that `value` reads inside `schema`.
+    fn parts(&self, schema: &'a Value) -> Vec<&'a Value> {
+        if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
+            let target = r.strip_prefix('#').and_then(|path| self.root.pointer(path));
+            return target.into_iter().collect();
+        }
+        let props = schema.get("properties").and_then(|v| v.as_object()).filter(|p| !p.is_empty());
+        let mut out: Vec<&Value> = props.into_iter().flat_map(|p| p.values()).collect();
+        for key in ["anyOf", "oneOf", "allOf"] {
+            out.extend(schema.get(key).and_then(|v| v.as_array()).into_iter().flatten());
+        }
+        out.extend(schema.get("items"));
+        if props.is_none() {
+            out.extend(schema.get("additionalProperties"));
+        }
+        out
+    }
+
+    /// Whether `schema`, or one that it leads to, contains itself.
+    fn recurses(&self, schema: &'a Value) -> bool {
+        // True while the schemas inside are being looked at.
+        let mut open: HashMap<*const Value, bool> = HashMap::new();
+        let mut todo = vec![(schema, false)];
+        while let Some((s, done)) = todo.pop() {
+            let key: *const Value = s;
+            if done {
+                open.insert(key, false);
+                continue;
+            }
+            match open.get(&key) {
+                Some(true) => return true,
+                Some(false) => continue,
+                None => {}
+            }
+            open.insert(key, true);
+            todo.push((s, true));
+            todo.extend(self.parts(s).into_iter().map(|p| (p, false)));
+        }
+        false
+    }
+
     /// `(body)*` then `next`: `body(self, back)` builds one iteration that ends in `back`.
     fn repeat(&mut self, next: u32, body: &dyn Fn(&mut Self, u32) -> Res<u32>) -> Res<u32> {
         let hub = self.nfa.state()?;
@@ -363,7 +404,10 @@ impl<'a> Compiler<'a> {
     fn object(&mut self, schema: &'a Value, depth: usize, next: u32) -> Res<u32> {
         let Some(props) = schema.get("properties").and_then(|v| v.as_object()).filter(|p| !p.is_empty()) else {
             let values = schema.get("additionalProperties");
-            if let Some(v) = values.filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+            // A recursive schema cannot be followed to its end (a map builds its values twice, so each level would double):
+            // such a map takes any values.
+            let typed = values.filter(|v| v.as_object().is_some_and(|o| !o.is_empty()) && !self.recurses(v));
+            if let Some(v) = typed {
                 return self.map(next, &|c, back| {
                     let after = c.nfa.ws(back)?;
                     c.value(v, depth + 1, after)
@@ -878,6 +922,56 @@ mod tests {
         assert!(accepts(json!({ "type": "array", "items": { "type": "integer" } }), "[1, 2, 3]"));
         assert!(accepts(json!({ "type": "string" }), "\"caf\u{e9} \\u00e9 \\n\""));
         assert!(!accepts(json!({ "type": "string" }), "\"unterminated"));
+    }
+
+    #[test]
+    fn maps_of_recursive_schemas_take_any_values() {
+        let map = json!({ "type": "object", "additionalProperties": { "$ref": "#" } });
+        assert!(accepts(map.clone(), r#"{"a": {"b": {}}, "c": {}}"#));
+        assert!(!accepts(map, "[1]"));
+        // Pydantic's `dict[str, Node]` inside of `Node`.
+        let node = json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "kids": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Node" } }
+            },
+            "required": ["name"]
+        });
+        let tree = json!({ "$ref": "#/$defs/Node", "$defs": { "Node": node } });
+        assert!(accepts(tree.clone(), r#"{"name": "r", "kids": {"a": {"name": "x", "kids": {}}}}"#));
+        assert!(!accepts(tree.clone(), r#"{"name": 1}"#), "the rest of the schema still holds");
+        assert!(!accepts(tree, r#"{"name": "r", "kids": [1]}"#));
+        // `dict[str, Tree]`, with a `list[Tree]` inside of `Tree`: the map is not part of the loop.
+        let trees = json!({
+            "type": "object",
+            "properties": {
+                "n": { "type": "integer" },
+                "trees": { "type": "object", "additionalProperties": { "$ref": "#/$defs/Tree" } }
+            },
+            "$defs": { "Tree": { "type": "object", "properties": {
+                "subs": { "type": "array", "items": { "$ref": "#/$defs/Tree" } } } } }
+        });
+        assert!(accepts(trees.clone(), r#"{"n": 1, "trees": {"a": {"subs": []}, "b": 2}}"#));
+        assert!(!accepts(trees, r#"{"n": "x", "trees": {}}"#));
+        // One schema used twice is no loop: the values are checked.
+        let leaves = json!({
+            "type": "object",
+            "additionalProperties": { "type": "object", "properties": {
+                "a": { "$ref": "#/$defs/Leaf" }, "b": { "$ref": "#/$defs/Leaf" } } },
+            "$defs": { "Leaf": { "type": "integer" } }
+        });
+        assert!(accepts(leaves.clone(), r#"{"k": {"a": 1, "b": 2}}"#));
+        assert!(!accepts(leaves, r#"{"k": {"a": 1, "b": "x"}}"#));
+        // Other errors stay, and so does the one for a recursive schema outside of a map.
+        let error = |schema: serde_json::Value| SchemaGrammar::new(&schema).err().unwrap();
+        let e = error(json!({ "type": "object", "properties": {
+            "x": { "type": "widget" }, "kids": { "type": "object", "additionalProperties": { "$ref": "#" } } } }));
+        assert!(e.contains("widget"), "{e}");
+        let e = error(json!({ "type": "object", "properties": { "next": { "$ref": "#" } } }));
+        assert!(e.contains("nests too deeply"), "{e}");
+        let e = error(json!({ "type": "array", "items": { "$ref": "#" } }));
+        assert!(e.contains("nests too deeply"), "{e}");
     }
 
     #[test]

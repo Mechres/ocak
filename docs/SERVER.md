@@ -109,8 +109,8 @@ thinking off. Function tools work, tools that OpenAI runs itself (`web_search`, 
   whole number outside (0.5 to 2.5 allows 0 to 3), and a number with bounds has no exponent.
 
 Other keywords are ignored. An object schema without `properties` accepts any JSON object, or one whose values are as
-`additionalProperties` says. A schema using something else (`allOf`, an unknown `type`, a `$ref` that recurses
-too deeply, ...) is rejected with a 400 naming the construct.
+`additionalProperties` says (any values where that schema is recursive). A schema using something else (`allOf`, an
+unknown `type`, a `$ref` that recurses too deeply, ...) is rejected with a 400 naming the construct.
 
 **Log-probabilities.** `logprobs: true` with `top_logprobs` (0-20) returns, per generated token, its
 log-probability under the model's own distribution (before penalties and grammar masks) and the most likely
