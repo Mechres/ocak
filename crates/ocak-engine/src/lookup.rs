@@ -261,6 +261,13 @@ impl LookupGate {
         self.owed = floor + 0.985 * (self.owed - floor);
     }
 
+    /// A step with the drafts of an MTP head that produced `tokens` (at least one): next to one, copies have to beat these.
+    pub fn head_step(&mut self, secs: f64, tokens: usize) {
+        for _ in 0..tokens {
+            self.plain_step(secs / tokens as f64);
+        }
+    }
+
     /// A verified draft that produced `tokens` (at least one).
     pub fn drafted_step(&mut self, secs: f64, tokens: usize) {
         if self.plain == 0.0 {

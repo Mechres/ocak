@@ -39,7 +39,7 @@ mod prefix;
 mod seq_file;
 mod slots;
 
-use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
+use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp, mtp_drafts};
 use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN, SHORT_DFLASH_DRAFTS};
 pub use images::{audio_pad_token, image_pad_token};
 use images::{images_end, inside_image, ImageSpan};
@@ -780,13 +780,9 @@ impl NativeEngine {
         }
         let mut native_mtp = mtp.is_none() && exec.native_mtp();
         if native_mtp {
-            let max_d = exec.max_verify_drafts();
-            let want = std::env::var("OCAK_MTP_DRAFTS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(2)
-                .clamp(1, max_d);
-            verify_cap = exec.reserve_verify_state(want);
+            let want = mtp_drafts(exec.max_verify_drafts());
+            let copies = prompt_lookup_on && exec.copies_beside_self_drafts();
+            verify_cap = exec.reserve_verify_state(if copies { want.max(LOOKUP_MAX_DRAFTS) } else { want });
             if verify_cap == 0 {
                 eprintln!("ocak: MTP disabled: no room for its verify state");
                 native_mtp = false;

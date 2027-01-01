@@ -291,6 +291,8 @@ struct GPle {
 
 /// Rows of the prompt tail the MTP head can warm its KV with in one submit.
 const MTP_WARM_ROWS: usize = 256;
+/// Most pairs that wait for the next draft (`pending_mtp_warm`); they fit before a full warm-up.
+const MTP_WAITING: usize = 4;
 
 /// The MTP head on the device: one full-attention block with its own KV / indexer caches, the `eh_proj` fusing the
 /// token embedding with the main model's 4-stream residual, and its head mixer. Its routed experts live in host memory.
@@ -3050,8 +3052,8 @@ impl Qwen4VkExec {
             head: upload_hc(&ctx, mg, &w.head)?,
             in4: zeros(&ctx, hc * 2 * n)?,
             emb: zeros(&ctx, n)?,
-            hrows: zeros(&ctx, MTP_WARM_ROWS * hc * n)?,
-            erows: zeros(&ctx, MTP_WARM_ROWS * n)?,
+            hrows: zeros(&ctx, (MTP_WARM_ROWS + MTP_WAITING) * hc * n)?,
+            erows: zeros(&ctx, (MTP_WARM_ROWS + MTP_WAITING) * n)?,
             amax: zeros(&ctx, 4)?,
         });
         Ok(())
@@ -3275,7 +3277,7 @@ impl Qwen4VkExec {
         if self.mtp.is_none() {
             return Err(EngineError::Unsupported("no MTP head".into()));
         }
-        if cnt == 1 && self.pending_mtp_warm.len() < 4 {
+        if cnt == 1 && self.pending_mtp_warm.len() < MTP_WAITING {
             if hs[0].len() != hw {
                 return Ok(0);
             }
@@ -3283,18 +3285,24 @@ impl Qwen4VkExec {
             self.pending_mtp_warm.push((hs[0].clone(), tokens[0], pos0));
             return Ok(1);
         }
-        self.pending_mtp_warm.clear();
+        // Pairs that wait for the slots just before these go first; others are of an earlier reply.
+        let mut waiting = std::mem::take(&mut self.pending_mtp_warm);
+        if waiting.iter().rev().zip(1..).any(|(w, back)| w.2 + back != pos0) {
+            waiting.clear();
+        }
+        let first = waiting.first().map_or(pos0, |w| w.2);
         self.ensure_mtp_cap(pos0 + MTP_WARM_ROWS + 8)?;
         let ctx = Arc::clone(&self.ctx);
         let m = self.mtp.as_ref().ok_or_else(|| EngineError::Unsupported("no MTP head".into()))?;
-        let mut h_all = Vec::with_capacity(cnt * hw);
-        let mut e_all = Vec::with_capacity(cnt * n);
-        for i in 0..cnt {
-            if hs[i].len() != hw {
+        let rows = waiting.len() + cnt;
+        let mut h_all = Vec::with_capacity(rows * hw);
+        let mut e_all = Vec::with_capacity(rows * n);
+        for (h, &token) in waiting.iter().map(|w| (&w.0, &w.1)).chain(hs.iter().zip(tokens).take(cnt)) {
+            if h.len() != hw {
                 return Ok(0);
             }
-            h_all.extend_from_slice(&hs[i]);
-            e_all.extend(self.cpu.embed_row(tokens[i]));
+            h_all.extend_from_slice(h);
+            e_all.extend(self.cpu.embed_row(token));
         }
         ctx.upload(&m.hrows, 0, bytemuck::cast_slice(&h_all)).map_err(be)?;
         ctx.upload(&m.erows, 0, bytemuck::cast_slice(&e_all)).map_err(be)?;
@@ -3303,21 +3311,21 @@ impl Qwen4VkExec {
         rec.set_defer_barriers(defer_barriers());
         let max_bt = ((self.b.e_tmp.size() as usize / 4) / (streams * 2 * n)).max(1);
         let mut off = 0usize;
-        while off < cnt {
-            let bt = (cnt - off).min(max_bt);
+        while off < rows {
+            let bt = (rows - off).min(max_bt);
             self.rec_mtp_kv_only(
                 &mut rec,
                 m,
                 (&m.hrows, (off * hw) as u64),
                 (&m.erows, (off * n) as u64),
-                pos0 + off,
+                first + off,
                 bt as u32,
             );
             off += bt;
         }
         rec.finish_and_wait().map_err(be)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
-            eprintln!("ocak: mtp warm {cnt} rows in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+            eprintln!("ocak: mtp warm {rows} rows in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
         }
         Ok(cnt)
     }
@@ -5682,6 +5690,10 @@ impl Executor for Qwen4VkExec {
 
     fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
         self.mtp_warm_rows(hs, tokens, pos0)
+    }
+
+    fn copies_beside_self_drafts(&self) -> bool {
+        true
     }
 
     fn max_verify_drafts(&self) -> usize {

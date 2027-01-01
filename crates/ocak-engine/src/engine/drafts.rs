@@ -11,6 +11,15 @@ pub(super) fn draft_tokens_per_step() -> usize {
         .clamp(1, 12)
 }
 
+/// Tokens an MTP head drafts per step (`OCAK_MTP_DRAFTS`, default 2), at most `most`. The verify may hold more, for copies.
+pub(super) fn mtp_drafts(most: usize) -> usize {
+    std::env::var("OCAK_MTP_DRAFTS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, most)
+}
+
 /// Loads the model named by `OCAK_DRAFT_MODEL` as a speculative-decoding draft for a target with
 /// `target_tok`. `None` (with a message) when it is unset, cannot be loaded, or its vocabulary differs.
 pub(super) fn load_draft_model(choice: &DraftChoice, target_tok: &Tokenizer, opts: &EngineOptions) -> Option<Box<NativeEngine>> {
@@ -118,7 +127,7 @@ impl NativeEngine {
     pub fn detach_draft_model(&mut self) {
         self.draft = None;
     }
-    /// Feeds the end of the prompt to the MTP drafter at slot `pos`; returns how many pairs it took.
+    /// Feeds several pairs to the MTP drafter from slot `pos` on; returns how many it took.
     pub(super) fn warm_mtp(&mut self, hs: &[Vec<f32>], toks: &[u32], pos: usize) -> usize {
         let taken = match self.mtp.as_mut() {
             Some(m) => m.warmup_kv_batch(hs, toks, pos),
@@ -153,10 +162,10 @@ impl NativeEngine {
     /// Feeds the pairs of a copied passage to the drafter from slot `pos` on; returns the next free slot.
     pub(super) fn dr_catch_up(&mut self, due: &mut Vec<(Vec<f32>, u32)>, pos: usize) -> usize {
         let (hs, toks): (Vec<_>, Vec<_>) = due.drain(..).unzip();
-        match self.mtp.as_mut().filter(|_| !toks.is_empty()) {
-            Some(m) => pos + m.warmup_kv_batch(&hs, &toks, pos).unwrap_or(0),
-            None => pos,
+        if toks.is_empty() {
+            return pos;
         }
+        pos + self.warm_mtp(&hs, &toks, pos)
     }
 
     /// Whether the last draft is likely enough to verify; `so_far` is the probability of the step's drafts together.

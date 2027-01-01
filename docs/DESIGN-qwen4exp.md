@@ -200,6 +200,10 @@ ones. `ci/mtp_lossless.sh` covers only the Qwen3.5-family RVN head, where verify
   cache. `h` is the main model's residual before the head mixer. The draft is the argmax of the head's own logits; chained
   drafts reuse the previous block output. The engine side is the existing MTP loop (the executor provides
   `native_mtp/mtp_draft/mtp_warm`). Acceptance is high (82% on prose in `mtp_draft_acceptance`, 96-98% on counting).
+- **Copied passages.** From 8 matching tokens on, prompt lookup drafts 3 tokens instead of the head, which gets the passage's
+  outputs in one batch before it drafts again (`mtp_due`, as on Qwen3.5 MoE). The head is hard to beat in regular text: in a
+  list of numbered functions all its drafts were accepted, while a copy breaks off at every number. So `LookupGate` compares
+  the time per token of both and asks for longer matches while copies lose.
 - **Cost model and result.** The model is bound by routed-expert reads: every extra verified token brings its own 8
   experts and, with only ~40-55 cached experts per layer, more cache misses (a 2-token verify spends ~9 ms in
   `moe_cache_fill` against ~2 ms for a plain step). A 2-token verify costs about 1.5-1.7x a decode step, a 3-token one about

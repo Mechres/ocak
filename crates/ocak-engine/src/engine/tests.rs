@@ -2074,6 +2074,171 @@ fn linear_snaps_follow_a_conversation_that_is_parked() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Copied passages next to an executor's own MTP head (Qwen4): prompt lookup drafts them, the reply stays the model's,
+/// and the head gets the pairs of the passage, in order, before it drafts again.
+#[test]
+fn copied_passages_beside_a_native_mtp_head() {
+    use super::{BackendKind, EngineOptions, GenRequest, NativeEngine, SamplerParams};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::Arc;
+
+    /// Says `reply` after any prompt. A hidden state is the position it belongs to.
+    struct Fake {
+        reply: Vec<u32>,
+        live: usize,
+        /// Where the last verify began.
+        verified: usize,
+        prompt: usize,
+        logits: [f32; 8],
+        hidden: [f32; 1],
+        /// Positions of the hidden states in the head's slots.
+        head: Vec<usize>,
+        copies: Arc<AtomicUsize>,
+    }
+    impl Fake {
+        fn after(&self, pos: usize) -> u32 {
+            self.reply.get(pos + 1 - self.prompt).copied().unwrap_or(3)
+        }
+        fn pair(&mut self, h: &[f32], slot: usize) {
+            self.head.truncate(slot);
+            assert_eq!(self.head.len(), slot, "the head has a gap");
+            let at = h[0] as usize;
+            assert!(self.head.last().is_none_or(|&p| p + 1 == at), "the head missed a token before {at}");
+            self.head.push(at);
+        }
+    }
+    impl Executor for Fake {
+        fn name(&self) -> String {
+            "fake".into()
+        }
+        fn forward(&mut self, _: u32, pos: usize, _: &[u32], out: Out) -> Result<(), EngineError> {
+            assert_eq!(pos, self.live, "evaluated on top of another state");
+            self.live += 1;
+            if out.logits {
+                if self.prompt == 0 {
+                    self.prompt = pos + 1;
+                }
+                self.logits = [0.0; 8];
+                self.logits[self.after(pos) as usize] = 1.0;
+            }
+            self.hidden = [pos as f32];
+            Ok(())
+        }
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+        fn hidden(&self) -> &[f32] {
+            &self.hidden
+        }
+        fn native_mtp(&self) -> bool {
+            true
+        }
+        fn copies_beside_self_drafts(&self) -> bool {
+            true
+        }
+        fn mtp_draft(&mut self, h: Option<&[f32]>, _: u32, pos: usize) -> Result<u32, EngineError> {
+            if let Some(h) = h {
+                self.pair(h, pos);
+            }
+            Ok(3)
+        }
+        fn mtp_warm(&mut self, hs: &[Vec<f32>], _: &[u32], pos0: usize) -> Result<usize, EngineError> {
+            for (i, h) in hs.iter().enumerate() {
+                self.pair(h, pos0 + i);
+            }
+            Ok(hs.len())
+        }
+        fn forward_verify_argmax(
+            &mut self,
+            tokens: &[u32],
+            pos0: usize,
+            _: &[u32],
+        ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+            assert_eq!(pos0, self.live, "verified on top of another state");
+            (self.verified, self.live) = (pos0, pos0 + tokens.len());
+            // Every verify takes as long, so copies pay.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            // The head drafts two tokens at most.
+            self.copies.fetch_add((tokens.len() == 4) as usize, Relaxed);
+            let at = pos0..self.live;
+            Ok(Some((
+                at.clone().map(|p| self.after(p)).collect(),
+                at.map(|p| vec![p as f32]).collect(),
+            )))
+        }
+        fn forward_verify2_argmax(
+            &mut self,
+            tokens: [u32; 2],
+            pos0: usize,
+            pt: &[u32],
+        ) -> Result<Option<([u32; 2], [Vec<f32>; 2])>, EngineError> {
+            let (v, h) = self.forward_verify_argmax(&tokens, pos0, pt)?.unwrap();
+            Ok(Some(([v[0], v[1]], [h[0].clone(), h[1].clone()])))
+        }
+        fn restore_recurrent(&mut self) -> Result<(), EngineError> {
+            self.restore_recurrent_to(0)
+        }
+        fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+            self.live = self.verified + k + 1;
+            Ok(())
+        }
+    }
+
+    let words = |s: &str| -> Vec<u32> { s.bytes().map(|b| u32::from(b - b'a') + 3).collect() };
+    let text = "abdcebacdaeebdcabceadbbecdaccbeadebcaadcbe";
+    // Repeats the prompt's middle, goes its own way, and repeats again.
+    let reply = [&text[4..30], "eeaddcaebbd", &text[10..38], "ddbba"].concat();
+    let path = std::env::temp_dir().join(format!("ocak-mtp-copies-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny_model(&[])).unwrap();
+    let opts = EngineOptions {
+        backend: BackendKind::CpuAvx2,
+        max_ctx: 64,
+        kv_pages: 64,
+    };
+    let mut e = NativeEngine::load(&path, opts).unwrap();
+    let copies = Arc::new(AtomicUsize::new(0));
+    e.max_ctx = 1024;
+    e.exec = Box::new(Fake {
+        reply: words(&reply),
+        live: 0,
+        verified: 0,
+        prompt: 0,
+        logits: [0.0; 8],
+        hidden: [0.0],
+        head: Vec::new(),
+        copies: Arc::clone(&copies),
+    });
+    e.native_mtp = true;
+    e.prompt_lookup = true;
+    e.verify_cap = 3;
+    e.cfg.is_hybrid = true;
+    e.rec_ok = false;
+    let req = GenRequest {
+        prompt: text.into(),
+        parse_special: false,
+        max_tokens: reply.len(),
+        sampler: SamplerParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stop: Vec::new(),
+        json_mode: false,
+        json_schema: None,
+        forced_call: None,
+        logprobs: None,
+        thinking: None,
+        images: Vec::new(),
+        hiddens: None,
+        call_tokens: None,
+    };
+    let r = e.generate(&req, |_, _| true).unwrap();
+    assert_eq!(r.tokens, words(&reply));
+    let n = copies.load(Relaxed);
+    assert!(n >= 4, "{n} copied drafts");
+    drop(e);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A Qwen4 turn that began in a slot is parked when it ends, and the next turn resumes from it. A shorter request beside
 /// it does not take its place.
 #[test]

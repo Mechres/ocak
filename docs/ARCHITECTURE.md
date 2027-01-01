@@ -142,7 +142,9 @@ Models without an MTP or DFlash drafter use **prompt lookup** instead: the most 
 current n-gram in the prompt and output so far proposes following tokens (3 on recurrent/hybrid models including
 Nemotron-H with Mamba-2 state rollback, adaptive 3–7 on pure-attention Vulkan models), which go through the same
 verify and rollback path. It costs no extra model pass, helps most on code editing and agent work where output
-repeats input, and backs off for a while after several fully rejected proposals. JSON mode and reasoning budgets
+repeats input, and backs off for a while after several fully rejected proposals. Qwen3.5 MoE and Qwen4 (on one Vulkan GPU)
+have an MTP head and use it in copied passages only, from 8 matching tokens on; on Qwen4 steps are timed, and the more time
+copies lose against the head's drafts, the longer the match has to be. JSON mode and reasoning budgets
 apply to every drafted token, also to those of MTP heads; log-probabilities come from the raw logits of the verify pass. Hybrid models with ShortConv layers (LFM) draft one token
 on Vulkan and do not use it on HIP, where those layers cannot roll back a multi-token verify.
 
