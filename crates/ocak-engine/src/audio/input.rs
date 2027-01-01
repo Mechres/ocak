@@ -2,7 +2,7 @@
 
 use super::gemma::{GemmaAudioEncoder, GemmaAudioKind};
 use super::minicpmo::listen::MiniCpmAudio;
-use crate::exec::EngineError;
+use crate::exec::{or_on_cpu, EngineError};
 use crate::vision::VisionEmbeds;
 use ocak_gguf::GgufFile;
 use std::path::Path;
@@ -60,8 +60,8 @@ impl ChatAudioEncoder {
         match self {
             Self::GemmaCpu(e) => e.encode(samples),
             #[cfg(feature = "vulkan")]
-            Self::GemmaVk(e) => or_on_cpu(e.encode(samples), || e.cpu().encode(samples)),
-            Self::MiniCpm(e) => or_on_cpu(e.encode(samples), || e.encode_on_cpu(samples)),
+            Self::GemmaVk(e) => or_on_cpu("audio", e.encode(samples), || e.cpu().encode(samples)),
+            Self::MiniCpm(e) => or_on_cpu("audio", e.encode(samples), || e.encode_on_cpu(samples)),
         }
     }
 
@@ -73,38 +73,5 @@ impl ChatAudioEncoder {
             Self::MiniCpm(e) if e.on_gpu() => "vulkan",
             Self::MiniCpm(_) => "cpu",
         }
-    }
-}
-
-/// `r`, or what `cpu` returns when the GPU ran out of memory: the chat model may have taken nearly all of it. The next clip
-/// tries the GPU again.
-fn or_on_cpu<T>(r: Result<T, EngineError>, cpu: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
-    match r {
-        Err(e) if e.is_out_of_device_memory() => {
-            eprintln!("ocak: Vulkan audio encoder unavailable ({e}); using the CPU encoder");
-            cpu()
-        }
-        r => r,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_full_gpu_moves_a_clip_to_the_cpu() {
-        let gpu = |m: &str| Err(EngineError::Backend(format!("vulkan error: {m}")));
-        assert_eq!(or_on_cpu(gpu("ERROR_OUT_OF_DEVICE_MEMORY"), || Ok(1)).unwrap(), 1);
-        // An error of the CPU encoder is not hidden.
-        let r = or_on_cpu::<i32>(gpu("ERROR_OUT_OF_DEVICE_MEMORY"), || {
-            Err(EngineError::Context("empty audio".into()))
-        });
-        assert!(matches!(r, Err(EngineError::Context(_))));
-        for m in ["ERROR_DEVICE_LOST", "ERROR_OUT_OF_HOST_MEMORY"] {
-            let e = or_on_cpu::<i32>(gpu(m), || panic!("{m} went to the CPU")).unwrap_err();
-            assert!(e.to_string().contains(m), "{e}");
-        }
-        assert_eq!(or_on_cpu(Ok(2), || panic!("a good result went to the CPU")).unwrap(), 2);
     }
 }

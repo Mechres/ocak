@@ -182,6 +182,10 @@ impl Qwen3VlVkEncoder {
         self.cpu.n_out()
     }
 
+    pub fn cpu(&self) -> &Qwen3VlEncoder {
+        &self.cpu
+    }
+
     /// Same contract as `Qwen3VlEncoder::encode`; `Unsupported` when the image has more than `MAX_PATCHES` patches.
     pub fn encode(&self, chw: &[f32], h: usize, w: usize) -> Result<VisionEmbeds, EngineError> {
         let p = self.cpu.embed_patches(chw, h, w)?;

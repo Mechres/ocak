@@ -167,7 +167,8 @@ always uses 896 x 896 (256 tokens): a non-square image is scaled to fit and cent
 On Gemma 3 and on Gemma 4 12B and larger the tokens of one image attend to each other in both directions, so an
 image is prefilled as one batch and is capped at 256 tokens there. The Gemma 4 E2B / E4B and Gemma 3 encoders
 run on Vulkan (Gemma 3: about 2 s per image, 55 s on the CPU); the Gemma 4 12B+ embedder has no transformer and runs
-on the CPU in well under 0.1 s.
+on the CPU in well under 0.1 s. When the GPU has no memory left for a picture, that picture is encoded on the
+CPU, which takes much longer; the next one tries the GPU again.
 
 **Audio (Gemma 4 E2B, E4B, 12B; native).** The same `mmproj` carries an audio encoder: send OpenAI `input_audio`
 parts (`{"type": "input_audio", "input_audio": {"data": <base64 file>, "format": "wav"}}`) in chat messages, in any

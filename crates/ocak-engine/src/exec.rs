@@ -49,6 +49,18 @@ impl EngineError {
     }
 }
 
+/// `r`, or what `cpu` returns when the GPU ran out of memory: the chat model may have taken nearly all of it. The next
+/// clip or picture (`what`: audio, vision) tries the GPU again.
+pub(crate) fn or_on_cpu<T>(what: &str, r: Result<T, EngineError>, cpu: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
+    match r {
+        Err(e) if e.is_out_of_device_memory() => {
+            eprintln!("ocak: Vulkan {what} encoder unavailable ({e}); using the CPU encoder");
+            cpu()
+        }
+        r => r,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Out {
     pub logits: bool,
@@ -599,7 +611,7 @@ pub(crate) fn max_verify_override() -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::EngineError;
+    use super::{or_on_cpu, EngineError};
 
     #[test]
     fn device_loss_is_recognised() {
@@ -607,5 +619,21 @@ mod tests {
         assert!(EngineError::Backend("hipError_t(719): unspecified launch failure".into()).is_device_lost());
         assert!(!EngineError::Backend("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
         assert!(!EngineError::KvExhausted.is_device_lost());
+    }
+
+    #[test]
+    fn only_a_full_gpu_moves_the_encoder_to_the_cpu() {
+        let gpu = |m: &str| Err(EngineError::Backend(format!("vulkan error: {m}")));
+        assert_eq!(or_on_cpu("audio", gpu("ERROR_OUT_OF_DEVICE_MEMORY"), || Ok(1)).unwrap(), 1);
+        // An error of the CPU encoder is not hidden.
+        let r = or_on_cpu::<i32>("audio", gpu("ERROR_OUT_OF_DEVICE_MEMORY"), || {
+            Err(EngineError::Context("empty audio".into()))
+        });
+        assert!(matches!(r, Err(EngineError::Context(_))));
+        for m in ["ERROR_DEVICE_LOST", "ERROR_OUT_OF_HOST_MEMORY"] {
+            let e = or_on_cpu::<i32>("audio", gpu(m), || panic!("{m} went to the CPU")).unwrap_err();
+            assert!(e.to_string().contains(m), "{e}");
+        }
+        assert_eq!(or_on_cpu("audio", Ok(2), || panic!("a good result went to the CPU")).unwrap(), 2);
     }
 }

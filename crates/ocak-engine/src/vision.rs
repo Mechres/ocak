@@ -10,6 +10,8 @@
 //!   LayerNorm'd and projected to the decoder width
 //! - `v.post_ln`, then the patch merger (`mm.0`, GELU, `mm.2`) giving one decoder-width embedding per 2x2 patches.
 
+#[cfg(feature = "vulkan")]
+use crate::exec::or_on_cpu;
 use crate::exec::EngineError;
 use crate::nn::layer_norm;
 use ocak_gguf::quant::dequantize_row;
@@ -606,11 +608,12 @@ impl VisionEncoder {
         }
     }
 
+    /// On the CPU when the GPU has no memory left for this picture.
     pub fn encode_picture(&self, p: &Picture) -> Result<VisionEmbeds, EngineError> {
         match (self, p) {
             (Self::MiniCpmCpu(e), Picture::Tiles(t)) => e.encode(t),
             #[cfg(feature = "vulkan")]
-            (Self::MiniCpmVk(e), Picture::Tiles(t)) => e.encode(t),
+            (Self::MiniCpmVk(e), Picture::Tiles(t)) => or_on_cpu("vision", e.encode(t), || e.cpu().encode(t)),
             (_, Picture::One(chw, h, w)) => self.encode(chw, *h, *w),
             _ => Err(EngineError::Unsupported("picture prepared for another encoder".into())),
         }
@@ -646,10 +649,11 @@ impl VisionEncoder {
             .par_iter()
             .map(|(rgb, w, h)| e.tiles(rgb, *w, *h, 0))
             .collect::<Result<Vec<_>, _>>()?;
+        let all: Vec<_> = tiles.iter().flat_map(|t| &t.tiles).collect();
         let rows = match self {
             #[cfg(feature = "vulkan")]
-            Self::MiniCpmVk(v) => v.encode_tiles(&tiles.iter().flat_map(|t| &t.tiles).collect::<Vec<_>>())?,
-            _ => e.encode_tiles(&tiles.iter().flat_map(|t| &t.tiles).collect::<Vec<_>>())?,
+            Self::MiniCpmVk(v) => or_on_cpu("vision", v.encode_tiles(&all), || e.encode_tiles(&all))?,
+            _ => e.encode_tiles(&all)?,
         };
         let pictures = tiles
             .iter()
@@ -728,19 +732,19 @@ impl VisionEncoder {
         match self {
             Self::Cpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
-            Self::Vk(e) => e.encode(chw, h, w),
+            Self::Vk(e) => or_on_cpu("vision", e.encode(chw, h, w), || e.cpu().encode(chw, h, w)),
             Self::GemmaCpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
-            Self::GemmaVk(e) => e.encode(chw, h, w),
+            Self::GemmaVk(e) => or_on_cpu("vision", e.encode(chw, h, w), || e.cpu().encode(chw, h, w)),
             Self::MuseCpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
-            Self::MuseVk(e) => e.encode(chw, h, w),
+            Self::MuseVk(e) => or_on_cpu("vision", e.encode(chw, h, w), || e.cpu().encode(chw, h, w)),
             Self::MiniCpmCpu(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
             #[cfg(feature = "vulkan")]
             Self::MiniCpmVk(_) => Err(EngineError::Unsupported("MiniCPM pictures go through `prepare`".into())),
             Self::Qwen25Cpu(e) => e.encode(chw, h, w),
             #[cfg(feature = "vulkan")]
-            Self::Qwen25Vk(e) => e.encode(chw, h, w),
+            Self::Qwen25Vk(e) => or_on_cpu("vision", e.encode(chw, h, w), || e.cpu().encode(chw, h, w)),
         }
     }
 
