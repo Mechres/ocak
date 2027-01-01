@@ -1273,13 +1273,22 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   (-11.5 ms); verify_batch3 540.1/539.7 -> **526.5/527.8 ms** (-12.7 ms); verify total ~1153 ->
   **1128.6 ms** (-24 ms, -2.1%).
 
+### `bc70bbc` IQ4_XS indexed matvec block size
+
+- `qmvid_q8_iq4_xs_b32` now derives rows per workgroup from `blockDim.y`; default is **4 rows**
+  (128-thread block) instead of 16 (512-thread). At VGPR 46 this raises occupancy from 16 to ~20
+  warps/CU. `OCAK_HIP_QMVID_IQ4XS_ROWS=1..16` overrides. Bitwise identical (rows 16/8/4 covered
+  by `hip_qmvid_row_packed_matches_legacy_bitwise`).
+- **Measured (graphed IQ4 512/128 A/B)**: rows 16 verify_batch2 603.4 / verify_batch3 530.0 ms ->
+  rows 4 **600.0 / 524.7 ms** (-8.7 ms, -0.8%); rows 2 same as 4, rows 8 neutral.
+
 ### Verification and current status
 
-- Gates at `e10eca4`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 65 passed /
+- Gates at `bc70bbc`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 65 passed /
   9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored; parity IQ3 + IQ4 `PARITY OK`; IQ3 MTP
   check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. (Default rustc 1.101 clippy has new lints in
   unrelated crates; keep CI gates on 1.97.0.)
-- **Decode verify gap**: ~1129 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
+- **Decode verify gap**: ~1120 ms vs VK 843 ms. Eager profile (IQ4, prompt 1 / decode 128; note
   sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
   (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
   (`ssm_out` 8.9 MB near bandwidth ceiling; small matrices latency-bound), `qmvid_q8_iq4_xs_b32`
