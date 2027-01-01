@@ -2112,6 +2112,79 @@ pub fn parse_reply(text: &str, marked: bool, id_prefix: &str, dialect: ToolDiale
     (plain(&clean), calls)
 }
 
+/// `parse_reply` for a reply that ended for the reason `finish`. A call that the output limit cut stays text: arguments may
+/// be missing, and the client could not tell.
+pub fn parse_reply_calls(
+    text: &str,
+    marked: bool,
+    id_prefix: &str,
+    dialect: ToolDialect,
+    tools: &[ToolDef],
+    finish: ocak_engine::FinishReason,
+) -> (String, Vec<ParsedToolCall>) {
+    if finish != ocak_engine::FinishReason::Length {
+        return parse_reply(text, marked, id_prefix, dialect, tools);
+    }
+    let mut guard = crate::call_guard::CallGuard::new(marked, dialect).with_tools(tools);
+    let text = guard.push(text) + &guard.flush();
+    let (whole, cut) = text.split_at(cut_call(&text, dialect).unwrap_or(text.len()));
+    let (clean, calls) = parse_tool_calls(whole, id_prefix, dialect, tools);
+    if cut.is_empty() {
+        return (plain(&clean), calls);
+    }
+    let clean = if calls.is_empty() { text } else { format!("{clean}\n{cut}") };
+    (plain(clean.trim()), calls)
+}
+
+/// Where the call starts that `text` ends in without its closing tag, unless nothing else is missing, which only calls in
+/// JSON and Gemma 4's show. LFM2's, Muse Glimmer's and GigaChat 4's parsers refuse unfinished calls themselves; gpt-oss has no
+/// tag to look for.
+fn cut_call(text: &str, dialect: ToolDialect) -> Option<usize> {
+    // The length of the JSON object that `s` starts with, if it is closed.
+    let whole_json = |s: &str| {
+        let (v, used) = take_json_object(s)?;
+        (used < s.len() || serde_json::from_str::<Value>(v).is_ok()).then_some(used)
+    };
+    let mut at = 0;
+    if dialect == ToolDialect::Inkling {
+        const MARK: &str = "<|content_invoke_tool_json|>";
+        loop {
+            let mark = at + text[at..].find(MARK)?;
+            let body = mark + MARK.len();
+            match whole_json(&text[body..]) {
+                Some(used) => at = body + used,
+                // The name stands before the mark.
+                None => return Some(text[at..mark].rfind('\n').map_or(at, |i| at + i + 1)),
+            }
+        }
+    }
+    const XML: (&str, &[&str]) = ("<function", &["</function>", "</tool_call>", ZYPHRA_CALL_CLOSE]);
+    const JSON: (&str, &[&str]) = ("<tool_call>", &["</tool_call>"]);
+    let (open, close) = match dialect {
+        ToolDialect::Lfm => return None,
+        ToolDialect::Qwen4 | ToolDialect::QwenXml | ToolDialect::Zyphra if text.contains("<function=") => XML,
+        ToolDialect::Zyphra => (ZYPHRA_CALL_OPEN, &[ZYPHRA_CALL_CLOSE][..]),
+        ToolDialect::MiniCpm5 if text.contains("<function") => (XML.0, &XML.1[..1]),
+        ToolDialect::MiniCpm5 if text.contains(JSON.0) => JSON,
+        // The whole reply is a call in JSON.
+        ToolDialect::MiniCpm5 => return (text.trim_start().starts_with('{') && whole_json(text).is_none()).then_some(0),
+        ToolDialect::Gemma4 => ("<|tool_call>", &["<tool_call|>"][..]),
+        ToolDialect::Inkling | ToolDialect::Atem | ToolDialect::Gcml | ToolDialect::Harmony => return None,
+        _ => JSON,
+    };
+    loop {
+        let start = at + text[at..].find(open)?;
+        let body = &text[start + open.len()..];
+        if let Some(end) = close.iter().filter_map(|c| Some(body.find(c)? + c.len())).min() {
+            at = start + open.len() + end;
+            continue;
+        }
+        let args = body.find('{').filter(|&i| !body[..i].contains('<'));
+        let whole = args.is_some_and(|i| dialect == ToolDialect::Gemma4 || whole_json(&body[i..]).is_some());
+        return (!whole).then_some(start);
+    }
+}
+
 pub fn parse_tool_calls(text: &str, id_prefix: &str, dialect: ToolDialect, tools: &[ToolDef]) -> (String, Vec<ParsedToolCall>) {
     let (clean, mut calls) = match dialect {
         ToolDialect::Hermes | ToolDialect::Granite => parse_tagged(text, "<tool_call>", "</tool_call>", &|b| parse_call_json(b, id_prefix)),
@@ -2261,6 +2334,107 @@ mod tests {
         let t = "<tool_call>\n{\"name\": \"f\", \"argu";
         let (clean, calls) = parse_tool_calls(t, "call_", ToolDialect::Hermes, &[]);
         assert_eq!((clean.as_str(), calls.len()), (t, 0));
+    }
+
+    #[test]
+    fn a_call_cut_by_the_output_limit_is_sent_whole_or_not_at_all() {
+        use ocak_engine::FinishReason::Length;
+        use ocak_tok::tokenizer::CALL_MARK;
+        let json = "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\", \"timeout\": 12}}\n</tool_call>";
+        let xml = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n<parameter=timeout>\n12\n</parameter>\n</function>\n</tool_call>";
+        let xing = "<tool_call>bash\n<param_key>command</param_key>\n<param_value>ls</param_value>\n<param_key>timeout</param_key>\n<param_value>12</param_value>\n</tool_call>";
+        for (dialect, call) in [
+            (ToolDialect::Hermes, json),
+            (ToolDialect::Granite, json),
+            (ToolDialect::QwenXml, json),
+            (ToolDialect::QwenXml, xml),
+            (ToolDialect::Qwen4, xml),
+            (ToolDialect::Zyphra, &xml.replace("tool_call>", "zyphra_tool_call>")),
+            (ToolDialect::Xing, xing),
+            (
+                ToolDialect::Xing,
+                "<tool_call>bash{\"command\": \"ls\", \"timeout\": 12}</tool_call>",
+            ),
+            (ToolDialect::ArgKey, &xing.replace("param_", "arg_")),
+            (
+                ToolDialect::Gemma4,
+                "<|tool_call>call:bash{command:<|\"|>ls<|\"|>,timeout:12}<tool_call|>",
+            ),
+            (
+                ToolDialect::MiniCpm5,
+                "<function name=\"bash\"><param name=\"command\">ls</param><param name=\"timeout\">12</param></function>",
+            ),
+            (
+                ToolDialect::Lfm,
+                "<|tool_call_start|>[bash(command=\"ls\", timeout=12)]<|tool_call_end|>",
+            ),
+            (ToolDialect::MiniCpm5, json),
+            (ToolDialect::Zyphra, &json.replace("tool_call>", "zyphra_tool_call>")),
+            (
+                ToolDialect::Inkling,
+                "bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls\",\"timeout\":12}}",
+            ),
+        ] {
+            let tags = dialect.call_tags();
+            for marked in [false, true] {
+                let call = match tags.filter(|_| marked) {
+                    Some((open, close)) => call
+                        .replace(open, &format!("{CALL_MARK}{open}"))
+                        .replace(close, &format!("{CALL_MARK}{close}")),
+                    None => call.to_string(),
+                };
+                let reply = format!("{call}\n{call}");
+                for end in (0..=reply.len()).filter(|&i| reply.is_char_boundary(i)) {
+                    let cut = &reply[..end];
+                    // A tag after a mark is one token.
+                    if let Some((_, tag)) = cut.rsplit_once(CALL_MARK) {
+                        if tags.is_some_and(|(open, close)| [open, close].iter().any(|t| t.starts_with(tag) && *t != tag)) {
+                            continue;
+                        }
+                    }
+                    let (clean, calls) = parse_reply_calls(cut, marked, "c", dialect, &bash_tool(), Length);
+                    for c in &calls {
+                        assert_eq!(c.arguments, json!({"command": "ls", "timeout": 12}), "{dialect:?} {cut}");
+                    }
+                    assert!(calls.len() >= (end + 1) / (call.len() + 1), "{dialect:?} {cut}");
+                    if calls.is_empty() {
+                        let text = |s: &str| plain(s).replace("zyphra_", "").split_whitespace().collect::<String>();
+                        assert_eq!(text(&clean), text(cut), "{dialect:?}");
+                    }
+                }
+            }
+        }
+        // The text around the calls and the cut call stay, once.
+        let cut = "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"";
+        let reply = format!("One.\n{json}\nTwo.\n{cut}");
+        let (clean, sent) = parse_reply_calls(&reply, false, "c", ToolDialect::Hermes, &bash_tool(), Length);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            clean.split_whitespace().collect::<Vec<_>>(),
+            format!("One. Two. {cut}").split_whitespace().collect::<Vec<_>>()
+        );
+        let calls = |text: &str, dialect| parse_reply_calls(text, false, "c", dialect, &bash_tool(), Length).1.len();
+        // Only the closing tag is missing.
+        let unclosed = json.strip_suffix("\n</tool_call>").unwrap();
+        assert_eq!(calls(unclosed, ToolDialect::Hermes), 1);
+        assert_eq!(calls(unclosed, ToolDialect::QwenXml), 1);
+        // The call is closed, only without `</function>`.
+        assert_eq!(calls(&xml.replace("</function>\n", ""), ToolDialect::Qwen4), 1);
+        // A slip in a closed call is not a cut, and something after the call is not one either.
+        let slip = "a<|content_invoke_tool_json|>{\"args\":{\"x\":1 \"y\":2}}\nb<|content_invoke_tool_json|>{\"args\":{}}";
+        assert_eq!(calls(slip, ToolDialect::Inkling), 2);
+        assert_eq!(calls(&format!("{unclosed}}}"), ToolDialect::Hermes), 1);
+        assert_eq!(
+            calls(
+                &format!("{}\n```", unclosed.replace("<tool_call>\n", "<tool_call>\n```json\n")),
+                ToolDialect::Hermes
+            ),
+            1
+        );
+        // MiniCPM5: the whole reply is a call in JSON.
+        let bare = unclosed.strip_prefix("<tool_call>\n").unwrap();
+        assert_eq!(calls(bare, ToolDialect::MiniCpm5), 1);
+        assert_eq!(calls(&bare[..bare.len() - 1], ToolDialect::MiniCpm5), 0);
     }
 
     #[test]

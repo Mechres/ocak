@@ -379,7 +379,7 @@ Forcing works by pre-filling the start of the reply where it begins with the
 answer; when the template opens a reasoning block first, or the model's call format has no
 pre-fill (Gemma 4, gpt-oss, LFM2 and others), the model may reason, and decoding is then constrained to
 the opening of a call to one of the tools (not on DiffusionGemma, which only gets a "must call" instruction).
-The arguments are the model's own, and `max_tokens` can still end the reply before the call. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in
+The arguments are the model's own, and `max_tokens` can still end the reply before the call. A call that it cuts stays text. Templates that open `<think>` only on request (Qwen3.5 family) are rendered in
 non-thinking mode for a forced call so the pre-fill applies, and a forced reply ends after its
 first call (`</tool_call>`), which keeps thinking models from continuing into an answer. The
 pre-fill stops at a token boundary of the model's own call text (for example `<tool_call>\n`, not

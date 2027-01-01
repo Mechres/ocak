@@ -742,7 +742,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
                 });
                 if has_tools {
                     let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                    let (clean, calls) = tools::parse_reply(&answer, marked, "call_", dialect, &tool_defs);
+                    let (clean, calls) = tools::parse_reply_calls(&answer, marked, "call_", dialect, &tool_defs, gr.finish_reason);
                     // Text after the first tool call (or of a malformed one) was not streamed.
                     let rest = gate.unstreamed(&clean);
                     if !rest.is_empty() {
@@ -890,7 +890,7 @@ pub(crate) async fn chat_completions(State(st): State<Arc<AppState>>, headers: H
     let build_choice = |index: usize, gr: &ocak_engine::GenResult| -> Value {
         let (reasoning_opt, answer_text) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
         let (mut msg_obj, finish_reason) = if has_tools {
-            let (clean, calls) = tools::parse_reply(&answer_text, marked, "call_", dialect, &tool_defs);
+            let (clean, calls) = tools::parse_reply_calls(&answer_text, marked, "call_", dialect, &tool_defs, gr.finish_reason);
             if !calls.is_empty() {
                 let tc_json: Vec<Value> = calls
                     .iter()
