@@ -1888,7 +1888,7 @@ impl Qwen4VkExec {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        self.replan(budget)?;
+        self.try_replan(budget)?;
         self.log_capacity(old_cap, t0);
         Ok(())
     }
@@ -1932,7 +1932,8 @@ impl Qwen4VkExec {
             self.stage_lent = total;
             if let Err(e) = self.replan(budget) {
                 self.stage_lent = 0;
-                return Err(e);
+                // Without the staging buffers the prompt takes the path of the cached experts.
+                return if e.is_device_lost() { Err(e) } else { Ok(()) };
             }
         }
         let mk = |bytes: u64| self.ctx.create_device_buffer(bytes.max(16)).map_err(be);
@@ -1976,7 +1977,7 @@ impl Qwen4VkExec {
                         .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA)),
                 )
             });
-            self.replan(budget)?;
+            self.try_replan(budget)?;
         }
         Ok(())
     }
@@ -2135,7 +2136,7 @@ impl Qwen4VkExec {
         let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| {
             plan_budget.min(held.saturating_add(free).saturating_sub(headroom))
         });
-        self.replan(budget)?;
+        self.try_replan(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
                 "ocak: qwen4exp expert caches restored in {:.0} ms (scratch + wait {t_wait:.0} ms, {waited} polls; budget {} of {} MiB)",
@@ -2243,7 +2244,7 @@ impl Qwen4VkExec {
             })
             .unwrap_or(0);
         let t0 = std::time::Instant::now();
-        self.replan(target_budget)?;
+        self.try_replan(target_budget)?;
         self.last_vram_replan = std::time::Instant::now();
         let new_held: u64 = (0..n_l).map(|il| self.held_vram(self.gs.place[il], il)).sum();
         let action = if new_held < held { "shrunk" } else { "expanded" };
@@ -2770,26 +2771,78 @@ impl Qwen4VkExec {
 
     /// Moves the expert placement exactly onto the plan for `budget` bytes of VRAM, the one a fresh load with that context
     /// would choose. Experts are not state (their weights are the mmap'd GGUF), so layers may move in either direction;
-    /// everything that changes is released before anything is allocated.
+    /// everything that changes is released before anything is allocated. After an error the layers that miss something run on
+    /// the CPU, so the next request still works; the next re-plan moves them back.
     fn replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        let res = self.move_experts(budget);
+        if res.is_err() {
+            self.unfinished_to_cpu();
+        }
+        res
+    }
+
+    /// `replan` where nothing depends on the plan being reached: after a failure the request goes on with what there is.
+    fn try_replan(&mut self, budget: u64) -> Result<(), EngineError> {
+        match self.replan(budget) {
+            Err(e) if !e.is_device_lost() => {
+                eprintln!("ocak: qwen4exp could not move the experts ({e}); some layers may run on the CPU for now");
+                Ok(())
+            }
+            res => res,
+        }
+    }
+
+    /// Puts every layer on the CPU that a failed `move_experts` left without its disk store, its cache or a staging buffer.
+    fn unfinished_to_cpu(&mut self) {
+        let lw = &self.cpu.weights().0[self.first..];
+        for (il, (l, w)) in self.layers.iter_mut().zip(lw).enumerate() {
+            let Some(e) = &l.exp else {
+                self.gs.place[il] = Place::Cpu;
+                continue;
+            };
+            let works = if e.is_disk() {
+                e.cache.is_some() && self.miss_stage.is_some() && self.disk_store.as_ref().is_some_and(|d| d.has_layer(il))
+            } else {
+                let t = [&w.ffn.gate_exps, &w.ffn.up_exps, &w.ffn.down_exps];
+                let fits = |s: &[Buffer; 3]| s.iter().zip(t).all(|(b, t)| b.size() >= t.info.n_bytes.max(16));
+                !e.in_gtt() || self.direct_host || self.stage.as_ref().is_some_and(fits)
+            };
+            if !works {
+                l.exp = None;
+                self.gs.place[il] = Place::Cpu;
+            } else if e.in_gtt() && e.cache.is_none() {
+                self.gs.place[il] = Place::Host(0);
+            }
+        }
+        // The second staging set is only used while no layer runs on the CPU, and then has to fit every host layer.
+        self.stage2 = None;
+    }
+
+    fn move_experts(&mut self, budget: u64) -> Result<(), EngineError> {
         let _readers = ocak_gguf::coldread::keep_readers();
         let (target, _) = self.gs.pi.plan(budget);
         let ctx = Arc::clone(&self.ctx);
         let g = Arc::clone(&self.gguf);
         let n_exp_total = self.cpu.n_expert_used().0;
-        let lw = &self.cpu.weights().0[self.first..];
+        let lw = &self.cpu.weights().0[self.first..self.first + self.layers.len()];
         let before = self.gs.place.clone();
         // Release first, then allocate: what a layer gives up pays for what another takes. A layer whose build fails
         // stays on the CPU, which is always valid.
+        let only_cache: Vec<bool> = (0..target.len())
+            .map(|il| {
+                let same = matches!(
+                    (before[il], target[il]),
+                    (Place::Host(_), Place::Host(_)) | (Place::DiskCached(_), Place::DiskCached(_))
+                );
+                same && self.layers[il].exp.is_some()
+            })
+            .collect();
         for il in 0..target.len() {
             let (cur, eff) = (before[il], target[il]);
             if cur == eff {
                 continue;
             }
-            if matches!(
-                (cur, eff),
-                (Place::Host(_), Place::Host(_)) | (Place::DiskCached(_), Place::DiskCached(_))
-            ) {
+            if only_cache[il] {
                 if let Some(e) = self.layers[il].exp.as_mut() {
                     e.cache = None;
                 }
@@ -2804,10 +2857,7 @@ impl Qwen4VkExec {
                 continue;
             }
             let f = &lw[il].ffn;
-            if matches!(
-                (cur, eff),
-                (Place::Host(_), Place::Host(_)) | (Place::DiskCached(_), Place::DiskCached(_))
-            ) {
+            if only_cache[il] {
                 let b = match eff {
                     Place::Host(b) | Place::DiskCached(b) => b,
                     _ => 0,
@@ -2821,7 +2871,17 @@ impl Qwen4VkExec {
                 let w = [&f.gate_exps, &f.up_exps, &f.down_exps];
                 self.layers[il].exp = build_exp(&ctx, &g, w, eff, n_exp_total, None)?;
             }
-            self.gs.place[il] = eff;
+            // No VRAM for the cache of a disk layer: it cannot run on the GPU without one.
+            if self.layers[il].exp.as_ref().is_some_and(|e| e.is_disk() && e.cache.is_none()) {
+                self.layers[il].exp = None;
+            }
+            self.gs.place[il] = if self.layers[il].exp.is_some() { eff } else { Place::Cpu };
+        }
+        let left = (0..target.len())
+            .filter(|&il| matches!(target[il], Place::DiskCached(_)) && self.layers[il].exp.is_none())
+            .count();
+        if left > 0 {
+            eprintln!("ocak: qwen4exp: no VRAM for the expert cache of {left} disk layers; they run on the CPU for now");
         }
         // Layers that are on disk for the first time: the store has to know them.
         let on_disk = |l: &GLayer| l.exp.as_ref().is_some_and(|e| e.is_disk());
