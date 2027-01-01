@@ -1282,7 +1282,7 @@ mod tests {
                 let bxq = ctx.alloc_buffer(4 * k).unwrap();
                 let bxsc = ctx.alloc_buffer(4 * (k / 32) * 16).unwrap();
                 kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (4 * k / 32) as u32).unwrap();
-                for batch in 2usize..=3 {
+                for batch in 2usize..=4 {
                     let yb = ctx.alloc_buffer(batch * m * 4).unwrap();
                     kernels
                         .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &yb, k as u32, m as u32, batch as u32)

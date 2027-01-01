@@ -1665,6 +1665,11 @@ DEFINE_QMVB_S16_SUBWARP(qmv2_q6_k_sw8, dqi32_q6_k, 2u, 8u)
 DEFINE_QMVB_S16_SUBWARP(qmv2_q6_k_sw16, dqi32_q6_k, 2u, 16u)
 DEFINE_QMVB_S16_SUBWARP(qmv3_q6_k_sw8, dqi32_q6_k, 3u, 8u)
 DEFINE_QMVB_S16_SUBWARP(qmv3_q6_k_sw16, dqi32_q6_k, 3u, 16u)
+DEFINE_QMVB_NOMIN(qmv4_q8_0, dqi32_q8_0, 4u)
+DEFINE_QMVB_MIN(qmv4_q5_k, dqi32_q5_k, 4u)
+DEFINE_QMVB_S16(qmv4_q6_k, dqi32_q6_k, 4u)
+DEFINE_QMVB_S16_SUBWARP(qmv4_q6_k_sw8, dqi32_q6_k, 4u, 8u)
+DEFINE_QMVB_S16_SUBWARP(qmv4_q6_k_sw16, dqi32_q6_k, 4u, 16u)
 DEFINE_QMVB_Q2K(qmv3_q2_k, 3u)
 DEFINE_QMVB_S16(qmv3_q3_k, dqi32_q3_k, 3u)
 
@@ -2999,6 +3004,11 @@ pub struct HipKernels {
     qmv2_q6_k_sw16: HipFunction,
     qmv3_q6_k_sw8: HipFunction,
     qmv3_q6_k_sw16: HipFunction,
+    qmv4_q8_0: HipFunction,
+    qmv4_q5_k: HipFunction,
+    qmv4_q6_k: HipFunction,
+    qmv4_q6_k_sw8: HipFunction,
+    qmv4_q6_k_sw16: HipFunction,
     qmv2_q2_k: HipFunction,
     qmv2_q3_k: HipFunction,
     qmv2_nvfp4: HipFunction,
@@ -3128,6 +3138,11 @@ impl HipKernels {
             qmv2_q6_k_sw16: module.function("qmv2_q6_k_sw16")?,
             qmv3_q6_k_sw8: module.function("qmv3_q6_k_sw8")?,
             qmv3_q6_k_sw16: module.function("qmv3_q6_k_sw16")?,
+            qmv4_q8_0: module.function("qmv4_q8_0")?,
+            qmv4_q5_k: module.function("qmv4_q5_k")?,
+            qmv4_q6_k: module.function("qmv4_q6_k")?,
+            qmv4_q6_k_sw8: module.function("qmv4_q6_k_sw8")?,
+            qmv4_q6_k_sw16: module.function("qmv4_q6_k_sw16")?,
             qmv2_q2_k: module.function("qmv2_q2_k")?,
             qmv2_q3_k: module.function("qmv2_q3_k")?,
             qmv2_nvfp4: module.function("qmv2_nvfp4")?,
@@ -3579,6 +3594,19 @@ impl HipKernels {
                 (3, HipWType::Q2_0) => self.launch_qmv1(&self.qmv3_q2_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
             };
+        }
+        if batch == 4 {
+            if qmv_batch_subwarp_enabled() && ty == HipWType::Q6K && matches!(k / 32, 8 | 16) {
+                let group = if k / 32 == 8 { 8u32 } else { 16u32 };
+                let func = if group == 8 { &self.qmv4_q6_k_sw8 } else { &self.qmv4_q6_k_sw16 };
+                return self.launch_qmv_b_sw(func, group, stream, w, xq, xsc, y, k, m, ty.row_bytes(k));
+            }
+            match ty {
+                HipWType::Q8_0 => return self.launch_qmv_batch(&self.qmv4_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                HipWType::Q5K => return self.launch_qmv_batch(&self.qmv4_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                HipWType::Q6K => return self.launch_qmv_batch(&self.qmv4_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                _ => {}
+            }
         }
         match ty {
             HipWType::F32 => self.launch_qmv_float_exact(&self.qmv_float_wide[(batch - 4) as usize], stream, w, x_f32, y, k, m),
