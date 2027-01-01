@@ -483,7 +483,7 @@ pub(crate) async fn anthropic_messages(
                     }
                     if has_tools {
                         let (_, answer) = reasoning::split_reasoning(&format!("{call_prefix}{}", gr.text), started_in_think);
-                        let (clean, calls) = tools::parse_reply(&answer, marked, "toolu_", dialect, &tool_defs);
+                        let (clean, calls) = tools::parse_reply_calls(&answer, marked, "toolu_", dialect, &tool_defs, gr.finish_reason);
                         let mut idx = if cur_block_kind.is_some() { cur_block_idx + 1 } else { 0 };
                         // Text after the calls (or a malformed call kept as text) was not streamed.
                         let rest = gate.unstreamed(&clean);
@@ -580,7 +580,7 @@ pub(crate) async fn anthropic_messages(
                 blocks.push(json!({ "type": "thinking", "thinking": r_txt, "signature": signature }));
             }
             let stop_reason = if has_tools {
-                let (clean, calls) = tools::parse_reply(&answer, marked, "toolu_", dialect, &tool_defs);
+                let (clean, calls) = tools::parse_reply_calls(&answer, marked, "toolu_", dialect, &tool_defs, gr.finish_reason);
                 if !calls.is_empty() {
                     if !clean.is_empty() {
                         blocks.push(json!({ "type": "text", "text": clean }));
