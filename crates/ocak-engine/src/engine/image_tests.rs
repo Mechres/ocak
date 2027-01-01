@@ -1,5 +1,6 @@
-//! Qwen4 chats with pictures on the single-request path, without a GPU: a stand-in executor whose next token depends on
-//! every token, picture row and RoPE triple it was fed, so a wrong resume point or position changes the reply.
+//! Qwen4 chats with pictures, and prompts whose client leaves, on the single-request path, without a GPU: a stand-in
+//! executor whose next token depends on every token, picture row and RoPE triple it was fed, so a wrong resume point or
+//! position changes the reply.
 
 use super::*;
 use crate::vision::VisionEmbeds;
@@ -87,9 +88,24 @@ impl Executor for StandIn {
         self.step(token as u64, pos, rope);
         Ok(())
     }
-    // The batches of `Qwen4VkExec::forward_batch`.
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, pt: &[u32], out: Out) -> Result<(), EngineError> {
+        self.forward_batch_until(tokens, pos0, pt, out, None, &mut || false).map(|_| ())
+    }
+    // The batches of `Qwen4VkExec::forward_batch_until`.
+    fn forward_batch_until(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        pt: &[u32],
+        out: Out,
+        _: Option<usize>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(usize, Vec<Vec<f32>>), EngineError> {
+        let rows = (0..tokens.len()).map(|i| vec![(pos0 + i) as f32]).collect();
         for (i, batch) in tokens.chunks(BATCH).enumerate() {
+            if i > 0 && stop() {
+                return Ok((i * BATCH, rows));
+            }
             let pos = pos0 + i * BATCH;
             if self.keep_at.is_some_and(|k| (pos..pos + batch.len()).contains(&k)) {
                 self.keep_at = None;
@@ -100,7 +116,7 @@ impl Executor for StandIn {
                 self.forward(t, pos + j, pt, out)?;
             }
         }
-        Ok(())
+        Ok((tokens.len(), rows))
     }
     fn forward_batch_collect_hiddens_tail(
         &mut self,
@@ -113,8 +129,8 @@ impl Executor for StandIn {
             logits: true,
             hidden: true,
         };
-        self.forward_batch(tokens, pos0, pt, out)?;
-        Ok((0..tokens.len()).map(|i| vec![(pos0 + i) as f32]).collect())
+        self.forward_batch_until(tokens, pos0, pt, out, None, &mut || false)
+            .map(|(_, rows)| rows)
     }
     fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
         self.delta = delta;
@@ -338,10 +354,8 @@ struct Reply {
     needs_solo: bool,
 }
 
-fn ask(e: &mut NativeEngine, sh: &Mutex<Shared>, prompt: &str, images: &[Arc<VisionEmbeds>]) -> Reply {
-    sh.lock().unwrap().evaluated = 0;
-    sh.lock().unwrap().batches.clear();
-    let req = GenRequest {
+fn request(prompt: &str, images: &[Arc<VisionEmbeds>]) -> GenRequest {
+    GenRequest {
         prompt: prompt.to_string().into(),
         parse_special: true,
         max_tokens: 24,
@@ -357,7 +371,13 @@ fn ask(e: &mut NativeEngine, sh: &Mutex<Shared>, prompt: &str, images: &[Arc<Vis
         thinking: None,
         images: images.to_vec(),
         hiddens: None,
-    };
+    }
+}
+
+fn ask(e: &mut NativeEngine, sh: &Mutex<Shared>, prompt: &str, images: &[Arc<VisionEmbeds>]) -> Reply {
+    sh.lock().unwrap().evaluated = 0;
+    sh.lock().unwrap().batches.clear();
+    let req = request(prompt, images);
     let r = e.generate(&req, |_, _| true).unwrap();
     let sh = sh.lock().unwrap();
     Reply {
@@ -618,4 +638,67 @@ fn a_text_prompt_never_resumes_an_image_chat() {
     let ids = e.tokenizer.encode(&next_turn(&p1, &r1.text, "bca"), true, true);
     assert!(ids.starts_with(&e.tokenizer.encode(&p1, true, true)));
     assert_eq!(e.match_prefix_for_prompt(&ids).unwrap().0, 0);
+}
+
+/// Asks as the server does, for a client that leaves while batch number `batches` of the prompt is read.
+fn leave(e: &mut NativeEngine, sh: &Mutex<Shared>, prompt: &str, batches: usize) -> GenResult {
+    sh.lock().unwrap().batches.clear();
+    let here = |_: u32, _: &str, _: &[TokenLogprob]| sh.lock().unwrap().batches.len() < batches;
+    let r = e.generate_yielding(&request(prompt, &[]), here, &|| false).unwrap();
+    e.finished(r)
+}
+
+#[test]
+fn a_prompt_whose_client_left_goes_on_where_it_stopped() {
+    for mtp in [false, true] {
+        let (mut e, sh) = engine(&format!("left-{mtp}"), mtp);
+        let (mut f, fsh) = engine(&format!("left-full-{mtp}"), mtp);
+        let long = |s: &str| format!("{START}{}<|im_end|>{START}op", s.repeat(150));
+
+        // Twice in the same prompt: each time it goes on from there.
+        let p1 = long("abcd");
+        for (batches, cache_n, read) in [(3, 0, 3 * BATCH), (2, 3 * BATCH, 5 * BATCH)] {
+            let r = leave(&mut e, &sh, &p1, batches);
+            assert_eq!((r.finish_reason, r.tokens.len()), (FinishReason::Cancelled, 0));
+            assert_eq!((r.timings.cache_n, r.timings.prompt_n), (cache_n, read));
+            assert_eq!(sh.lock().unwrap().seq.cache.len(), read);
+        }
+        let r1 = ask(&mut e, &sh, &p1, &[]);
+        assert_eq!(r1.cache_n, 5 * BATCH);
+        same(&r1, &full(&mut f, &fsh, &p1, &[]));
+
+        // In the next turn, whose message is then changed: from the start of the turn before it.
+        let p2 = next_turn(&p1, &r1.text[10..], &"bca".repeat(100));
+        let turn = e.tokenizer.encode(&p1, true, true).len() - 3; // the last marker
+        assert_eq!(leave(&mut e, &sh, &p2, 2).timings.prompt_n, turn + 2 * BATCH);
+        let p2 = next_turn(&p1, &r1.text[10..], "cab");
+        let r2 = ask(&mut e, &sh, &p2, &[]);
+        assert_eq!(r2.cache_n, turn);
+        same(&r2, &full(&mut f, &fsh, &p2, &[]));
+
+        // In another chat: the one before it comes back from host memory.
+        assert_eq!(leave(&mut e, &sh, &long("ponm"), 2).timings.prompt_n, 2 * BATCH);
+        let p3 = next_turn(&p2, &r2.text, "bca");
+        let r3 = ask(&mut e, &sh, &p3, &[]);
+        assert!(r3.cache_n >= r2.seq.cache.len() - 1, "cache {}", r3.cache_n);
+        same(&r3, &full(&mut f, &fsh, &p3, &[]));
+    }
+}
+
+#[test]
+fn a_prompt_is_read_as_before_when_its_client_stays() {
+    for mtp in [false, true] {
+        let (mut e, sh) = engine(&format!("stays-{mtp}"), mtp);
+        let p = format!("{START}{}<|im_end|>{START}op", "abcd".repeat(150));
+        let r = ask(&mut e, &sh, &p, &[]);
+        let batches = std::mem::take(&mut sh.lock().unwrap().batches);
+        e.clear_kv();
+        assert_eq!(leave(&mut e, &sh, &p, usize::MAX).text, r.text);
+        assert_eq!(sh.lock().unwrap().batches, batches);
+        // `generate` does not ask during the prompt: it ends at the first token.
+        e.clear_kv();
+        let one = e.generate(&request(&p, &[]), |_, _| false).unwrap();
+        assert_eq!((one.finish_reason, one.timings.prompt_n), (FinishReason::Cancelled, 605));
+        assert!(!one.tokens.is_empty());
+    }
 }

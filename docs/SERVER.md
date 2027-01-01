@@ -388,7 +388,8 @@ switch their reasoning off (Qwen, Ornith, MiniCPM, LFM3) answer directly; with o
 gpt-oss and the Inkling models reason first (as set with `reasoning_effort`), and the constraint starts with the final answer. With tools in the
 request, thinking off means a short reasoning on gpt-oss, Muse Glimmer and Neutrino-2: they cannot call a tool from inside the answer.
 
-**Cancellation.** Closing the connection cancels the generation (also when tools are in use).
+**Cancellation.** Closing the connection cancels the generation (also when tools are in use); Qwen4 on Vulkan with one
+card also stops reading the text prompt of a lone request, after the current chunk (up to 3072 tokens), and keeps what it has read.
 
 **Concurrency.** Up to 8 requests for the same dense or mixture-of-experts model are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
