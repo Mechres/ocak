@@ -56,6 +56,7 @@ pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod rba_kv;
+pub mod rba_nvme;
 mod safetensors;
 pub mod sampler;
 #[cfg(feature = "vulkan")]

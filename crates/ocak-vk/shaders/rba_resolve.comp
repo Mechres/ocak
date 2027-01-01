@@ -32,7 +32,7 @@ layout(set = 0, binding = 0) readonly buffer IDS { uint ids[]; };
 layout(set = 0, binding = 1) readonly buffer CNT { uint cnt[]; };
 layout(set = 0, binding = 2) coherent buffer PT { uint pt_vram[]; };
 layout(set = 0, binding = 3) coherent buffer STATE { uint state[]; };
-layout(set = 0, binding = 4) writeonly buffer MISSES { uint misses[]; };
+layout(set = 0, binding = 4) buffer MISSES { uint misses[]; };
 layout(push_constant) uniform PC {
     uint pos0;
     uint bt;
@@ -43,12 +43,14 @@ layout(push_constant) uniform PC {
     uint dirty_lo;
     uint dirty_hi;
     uint tok_off;
+    uint overflow_mode;
 } pc;
 
 const uint UNMAPPED = 0xFFFFFFFFu;
+const uint OV_BIT = 0x80000000u;
 const uint MAX_SLOTS = 2048u;
-const uint HT_SIZE = 2048u;
-const uint MAX_MISSES = 1280u;
+const uint HT_SIZE = 4096u;
+const uint MAX_MISSES = 1536u;
 const uint LRFU_BONUS = 4u;
 const uint LRFU_MAX_BONUS = 16u;
 
@@ -61,7 +63,7 @@ shared uint hist16[16];
 shared uint nm_total;
 shared uint n_refresh;
 shared uint n_hits;
-shared uint n_untouched;
+shared uint n_touched;
 shared uint s_prefix;
 shared uint s_need;
 shared uint total_lt;
@@ -78,7 +80,7 @@ void record_page(uint pg) {
         }
         return;
     }
-    if (nm_total >= MAX_MISSES) return;
+    if (nm_total > MAX_MISSES) return;
     uint h = (pg * 2654435761u) & (HT_SIZE - 1u);
     for (uint probe = 0u; probe < HT_SIZE; probe++) {
         uint idx = (h + probe) & (HT_SIZE - 1u);
@@ -96,6 +98,18 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint own_off = 4u;
     uint stp_off = 4u + pc.n_slots;
+
+    // CLEAR OVERFLOW mode (`bt == 0xFFFFFFFFu`): restore `dirty_hi` tagged overflow entries
+    // starting at `misses[1 + 2 * dirty_lo]` back to `UNMAPPED` in `pt_vram[]`.
+    if (pc.bt == 0xFFFFFFFFu) {
+        for (uint k = tid; k < pc.dirty_hi; k += 256u) {
+            uint ov_pg = misses[1u + 2u * (pc.dirty_lo + k)];
+            if (ov_pg < pc.cap_pages && pt_vram[ov_pg] >= OV_BIT) {
+                pt_vram[ov_pg] = UNMAPPED;
+            }
+        }
+        return;
+    }
 
     // INVALIDATE mode (`bt == 0`): evict every slot with logical page >= `dirty_lo`.
     if (pc.bt == 0u) {
@@ -121,7 +135,7 @@ void main() {
         nm_total = 0u;
         n_refresh = 0u;
         n_hits = 0u;
-        n_untouched = 0u;
+        n_touched = 0u;
         total_lt = 0u;
         out_lt = 0u;
         out_eq = 0u;
@@ -169,6 +183,20 @@ void main() {
     memoryBarrierShared();
     barrier();
 
+    if (tid < 64u) {
+        uint bits = bitCount(touched[tid]);
+        if (bits > 0u) atomicAdd(n_touched, bits);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint n_untouched = pc.n_slots - n_touched;
+    if ((pc.overflow_mode == 1u && (nm_total > MAX_MISSES || nm_total > n_untouched)) ||
+        (pc.overflow_mode == 2u && nm_total > MAX_MISSES)) {
+        if (tid == 0u) misses[0] = UNMAPPED;
+        return;
+    }
+
     uint clk = state[0] + 1u;
     // Step 3: boost touched slots with LRFU and populate `sst[]` for untouched victim candidates.
     for (uint s = tid; s < pc.n_slots; s += 256u) {
@@ -180,7 +208,6 @@ void main() {
         } else {
             uint o = state[own_off + s];
             sst[s] = (o == 0u) ? 0u : min(max(stp, 1u), 0xFFFFFFFEu);
-            atomicAdd(n_untouched, 1u);
         }
     }
     memoryBarrierShared();
@@ -188,6 +215,7 @@ void main() {
 
     uint nm = min(nm_total, min(MAX_MISSES, n_untouched));
     uint nr = n_refresh;
+    uint nm_ov = (pc.overflow_mode == 2u && nm_total > nm) ? (nm_total - nm) : 0u;
     if (nm > 0u) {
         // Step 4: 4-pass 8-bit radix select for the `nm`-th smallest timestamp in `sst[0..n_slots]`.
         uint need = nm;
@@ -267,11 +295,25 @@ void main() {
         }
     }
 
+    if (nm_ov > 0u) {
+        // Step 5 (overflow_mode == 2): tag remaining unique misses with temporary overflow staging
+        // indices `OV_BIT | k` so `attn_sparse_rba` reads them from `overflow_stage[k]` without
+        // evicting touched VRAM slots; cleared immediately after attention via `bt == 0xFFFFFFFFu`.
+        for (uint k = tid; k < nm_ov; k += 256u) {
+            uint ov_pg = miss_pages[nm + k];
+            uint ov_slot = OV_BIT | k;
+            pt_vram[ov_pg] = ov_slot;
+            uint out_idx = nr + nm + k;
+            misses[1u + 2u * out_idx] = ov_pg;
+            misses[2u + 2u * out_idx] = ov_slot;
+        }
+    }
+
     if (tid == 0u) {
-        misses[0] = nr + nm;
+        misses[0] = nr + nm + nm_ov;
         state[0] = clk;
         state[1] += n_hits;
-        state[2] += nm;
+        state[2] += nm + nm_ov;
         state[3] += nr;
     }
 }

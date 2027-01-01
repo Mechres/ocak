@@ -142,8 +142,8 @@ void main() {
             uint log_page = p >> 4u;
             uint page = pt[log_page];
 #ifdef RBA_COLD
-            bool use_cold = (page == 0xFFFFFFFFu);
-            if (use_cold) page = log_page;
+            bool use_cold = (page >= 0x80000000u);
+            if (use_cold) page = (page == 0xFFFFFFFFu) ? log_page : (page & 0x7FFFFFFFu);
 #else
             const bool use_cold = false;
 #endif
