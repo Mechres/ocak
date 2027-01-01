@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod canvas;
-pub(crate) mod disk;
 mod kv;
 mod layers;
 mod load;
@@ -59,7 +58,7 @@ const PREFILL_BATCH_TIGHT: usize = 256;
 /// Largest prefill batch of MoE models: each expert gets few rows of a batch, and layers with host-resident experts copy
 /// all of them to VRAM once per batch. RX 6700 XT, 2.5K-token prompts, 256 -> 1024 -> 2048: Qwen3-30B-A3B 397 -> 963 ->
 /// 1173 tok/s, MiniCPM5-15B-A2.5B 1764 -> 2336 -> 2418. Dense models gain nothing.
-const PREFILL_BATCH_MOE: usize = 2048;
+pub(crate) const PREFILL_BATCH_MOE: usize = 2048;
 /// The same with experts on disk, where every batch reads nearly the whole file once: gpt-oss-20b with split files on an RX
 /// 6700 XT, a 3.6K-token prompt from a 2.5 GB/s SSD: 400 -> 862 tok/s.
 pub(crate) const PREFILL_BATCH_DISK: usize = 4096;
@@ -446,7 +445,7 @@ pub struct VkExec {
     tap_steps: bool,
     cpu_ffn_io: std::sync::Mutex<Option<CpuFfnIo>>,
     /// Experts read from the model file, for the layers `VkMoe::on_disk`.
-    disk: std::sync::Mutex<Option<disk::DiskIo>>,
+    disk: std::sync::Mutex<Option<crate::expert_disk::DiskIo>>,
     o_host: Option<Buffer>,
     /// Maximum number of recent token rows kept in `tap_accum` (0 = unbounded).
     tap_max_rows: usize,

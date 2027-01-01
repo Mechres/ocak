@@ -9,18 +9,22 @@
 //! The CPU has to know the routed experts before it can read them, so a disk layer cuts the recording in two
 //! (`Recorder::flush`): the first part runs to the end before the second one is recorded.
 
-use super::*;
 use crate::disk_expert_store::{DiskExpertStore, PrefillPrefetcher, RamBudgetPolicy, StrippedExpertManifest};
+use crate::exec::EngineError;
 use crate::expert_cache::{ExpertCache, MAX_IDS, MAX_SLOTS};
-use ocak_vk::SharedBuffer;
+use crate::vk_exec::{PREFILL_BATCH_DISK, PREFILL_BATCH_MOE};
+use ocak_gguf::GgufFile;
+use ocak_vk::{Buffer, Recorder, SharedBuffer, VkContext};
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::sync::Arc;
 
 /// Prompt batches from this size on read whole layers, one ahead of the GPU; smaller ones only the experts they use.
 const WHOLE_LAYER_ROWS: u32 = 512;
 
 /// When to read experts from the file.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(super) enum DiskMode {
+pub(crate) enum DiskMode {
     Off,
     /// Not set: only when they are larger than the whole RAM, which could not work otherwise.
     Unset,
@@ -30,7 +34,7 @@ pub(super) enum DiskMode {
 }
 
 impl DiskMode {
-    pub(super) fn from_env() -> Self {
+    pub(crate) fn from_env() -> Self {
         match std::env::var("OCAK_EXPERT_DISK_CACHE").as_deref() {
             Ok("auto") => Self::Auto,
             Ok("1" | "on" | "true" | "force") => Self::Force,
@@ -41,7 +45,7 @@ impl DiskMode {
 
     /// `needed`: the experts for host memory, `free`: what is free there with some left for others, `ram`: all of the RAM
     /// (0 if unknown).
-    pub(super) fn wants(self, needed: u64, free: u64, ram: u64) -> bool {
+    pub(crate) fn wants(self, needed: u64, free: u64, ram: u64) -> bool {
         match self {
             Self::Off => false,
             Self::Unset => ram > 0 && needed > ram,
@@ -55,7 +59,7 @@ impl DiskMode {
 /// Reading an expert costs far more than copying it from host memory, so the caches get as much as they can use. None if
 /// they could not hold the experts of one token. `batch`: the experts that make room for the largest prompt batches, each of
 /// which reads the whole file once.
-pub(super) fn plan(n_layers: usize, resident_now: usize, n_expert: usize, n_used: usize, batch: usize) -> Option<(usize, usize)> {
+pub(crate) fn plan(n_layers: usize, resident_now: usize, n_expert: usize, n_used: usize, batch: usize) -> Option<(usize, usize)> {
     let most = (n_expert * 3 / 8).min(MAX_SLOTS);
     let total = (resident_now * n_expert).saturating_sub(n_expert / 2 + batch);
     let (resident, slots) = crate::expert_cache::plan(true, most, n_layers, resident_now, n_expert, n_used, Some(total));
@@ -74,7 +78,7 @@ pub(crate) fn largest_batch(in_host: u64) -> usize {
     }
 }
 
-pub(super) struct DiskIo {
+pub(crate) struct DiskIo {
     store: DiskExpertStore,
     /// The layers read from the file, in order.
     layers: Vec<usize>,
@@ -92,31 +96,32 @@ pub(super) struct DiskIo {
 }
 
 impl DiskIo {
-    /// `tensors`: the names of a layer's expert tensors (two or three), `layers`: the layers to read from the file.
+    /// `tensors`: a layer's expert tensors (two or three), which `name` turns into the names in the file; `layers`: the layers
+    /// to read from the file; `n_used`, `n_expert`: experts per token and the most of any layer.
     /// When `split` is `Some`, reads experts exclusively from the verified companion `.ocak-exp` sidecar (activating
     /// all MoE layers in `all_layers` so VRAM-resident layers can also be loaded straight from the sidecar while only
     /// counting `layers` toward the direct-I/O RAM budget).
-    pub(super) fn new(
+    pub(crate) fn new(
         ctx: &Arc<VkContext>,
         g: &GgufFile,
-        cfg: &ModelConfig,
+        (n_layer, n_used, n_expert): (usize, usize, usize),
+        name: &dyn Fn(usize, &str) -> String,
         tensors: &[&str],
-        layers: Range<usize>,
+        layers: &[usize],
         all_layers: Range<usize>,
         split: Option<&StrippedExpertManifest>,
     ) -> Result<Self, EngineError> {
-        let m = cfg.moe.as_ref().expect("disk mode without MoE");
         let mut policy = DiskExpertStore::configured_policy();
         if std::env::var_os("OCAK_EXPERT_RAM_MAX_MB").is_none() {
             policy = with_free_ram(policy, ocak_sysfs::amdgpu::own_memory().available_bytes);
         }
         let mut stride = 0;
         let (store, disk_layers) = if let Some(manifest) = split {
-            let mut active = vec![false; cfg.n_layer];
-            let mut on_disk = vec![false; cfg.n_layer];
+            let mut active = vec![false; n_layer];
+            let mut on_disk = vec![false; n_layer];
             let mut disk_layers = Vec::new();
             for i in all_layers {
-                let first_name = format!("blk.{i}.{}", tensors[0]);
+                let first_name = name(i, tensors[0]);
                 if manifest.tensor(&first_name).is_none() {
                     continue;
                 }
@@ -128,7 +133,7 @@ impl DiskIo {
                         .iter()
                         .map(|n| {
                             manifest
-                                .tensor(&format!("blk.{i}.{n}"))
+                                .tensor(&name(i, n))
                                 .ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.{n} in split manifest")))
                                 .map(|tm| tm.slice_bytes() as usize)
                         })
@@ -141,16 +146,16 @@ impl DiskIo {
             let store = DiskExpertStore::from_split_sidecar(manifest, &active, &on_disk, policy)?;
             (store, disk_layers)
         } else {
-            let named = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}"));
-            let disk_layers: Vec<usize> = layers.filter(|&i| named(i, tensors[0]).is_some()).collect();
-            let mut threes = vec![None; cfg.n_layer];
-            let mut pairs = vec![None; cfg.n_layer];
+            let named = |i: usize, n: &str| g.tensor(&name(i, n));
+            let disk_layers: Vec<usize> = layers.iter().copied().filter(|&i| named(i, tensors[0]).is_some()).collect();
+            let mut threes = vec![None; n_layer];
+            let mut pairs = vec![None; n_layer];
             for &i in &disk_layers {
                 let ts = tensors
                     .iter()
                     .map(|n| named(i, n).ok_or_else(|| EngineError::Unsupported(format!("missing blk.{i}.{n}"))))
                     .collect::<Result<Vec<_>, _>>()?;
-                stride = stride.max(ts.iter().map(|t| t.n_bytes as usize / m.n_expert).sum::<usize>());
+                stride = stride.max(ts.iter().map(|t| t.n_bytes as usize / t.ne[2].max(1) as usize).sum::<usize>());
                 match ts[..] {
                     [a, b, c] => threes[i] = Some([a, b, c]),
                     [a, b] => pairs[i] = Some([a, b]),
@@ -171,7 +176,7 @@ impl DiskIo {
         if store.has_sidecar() && stride > 0 {
             stride = stride.next_multiple_of(4096);
         }
-        let cap = (2 * m.n_used).clamp(8, MAX_IDS);
+        let cap = (2 * n_used).clamp(8, MAX_IDS);
         let shared = |bytes: usize| {
             ctx.create_shared_buffer(bytes as u64)
                 .map_err(|e| EngineError::Backend(e.to_string()))
@@ -194,18 +199,18 @@ impl DiskIo {
             stage: shared(cap * stride)?,
             cap,
             stride,
-            back: shared(4 * (1 + 2 * MAX_IDS).max(m.n_expert))?,
+            back: shared(4 * (1 + 2 * MAX_IDS).max(n_expert))?,
             ahead: None,
             due: VecDeque::new(),
             keep,
         })
     }
 
-    pub(super) fn read_sidecar_layer_tensors(&self, il: usize) -> Result<Vec<Vec<u8>>, EngineError> {
+    pub(crate) fn read_sidecar_layer_tensors(&self, il: usize) -> Result<Vec<Vec<u8>>, EngineError> {
         self.store.read_sidecar_layer_tensors(il)
     }
 
-    pub(super) fn adapt_memory(&mut self) {
+    pub(crate) fn adapt_memory(&mut self) {
         self.store.adapt_memory(false);
     }
 
@@ -257,7 +262,7 @@ impl DiskIo {
             .collect()
     }
 
-    /// Copies all experts of layer `li` to `dst`, reading the layers after it meanwhile. False when there is no memory to
+    /// Copies all experts of layer `li` to `dst`, reading the layers after it and before `last` meanwhile. False when there is no memory to
     /// read ahead into. Everything recorded before must have run.
     fn load_layer(
         &mut self,
@@ -270,7 +275,6 @@ impl DiskIo {
     ) -> Result<bool, EngineError> {
         if self.ahead.is_none() || self.due.front() != Some(&li) {
             self.ahead = None;
-            // The model's last layer is mostly run for one row alone.
             self.due = self.layers.iter().copied().filter(|&i| i >= li && (i < last || i == li)).collect();
             self.ahead = self.store.start_prefill_prefetch(ctx, self.due.iter().copied().collect());
         }
@@ -297,6 +301,61 @@ impl DiskIo {
         }
         Ok(true)
     }
+
+    /// Fills the VRAM cache of layer `li` after its lookup of `count` ids has been recorded (`misses`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill(
+        &mut self,
+        rec: &mut Recorder<'_>,
+        li: usize,
+        cache: &ExpertCache,
+        misses: &Buffer,
+        count: u32,
+        slices: &[u64],
+    ) -> Result<(), EngineError> {
+        let words = 1 + 2 * count as usize;
+        rec.copy_to_host(misses, 0, &self.back, 0, words as u64 * 4);
+        rec.flush().map_err(be)?;
+        let w = self.words(words);
+        let n = (w[0] as usize).min(count as usize);
+        let missing: Vec<(usize, usize)> = w[1..1 + 2 * n].chunks_exact(2).map(|p| (p[0] as usize, p[1] as usize)).collect();
+        let dst: Vec<&Buffer> = cache.bufs.iter().collect();
+        let r = self.load(rec, li, &missing, &dst, slices);
+        if r.is_err() {
+            // The lookup already counts the missing experts as present: forget them all.
+            rec.fill_zero(&cache.state);
+            let _ = rec.flush();
+        }
+        r
+    }
+
+    /// Puts the experts of layer `li` that a prompt batch of `batch` rows uses into the staging buffers `dst`, each at its own
+    /// place. `list`: what `moe_group` wrote for the layer's `n_expert` experts. Layers from `last` on are not read ahead.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage(
+        &mut self,
+        ctx: &Arc<VkContext>,
+        rec: &mut Recorder<'_>,
+        (li, last): (usize, usize),
+        batch: u32,
+        (list, n_expert): (&Buffer, usize),
+        dst: &[&Buffer],
+        slices: &[u64],
+    ) -> Result<(), EngineError> {
+        rec.copy_to_host(list, 0, &self.back, 0, n_expert as u64 * 4);
+        rec.flush().map_err(be)?;
+        let rows = self.words(n_expert);
+        if batch >= WHOLE_LAYER_ROWS && self.load_layer(ctx, rec, li, last, &rows, dst)? {
+            return Ok(());
+        }
+        // The answer goes on with the experts that the prompt used most: those come first and stay in RAM.
+        let mut used: Vec<(usize, u32)> = rows.into_iter().enumerate().filter(|&(_, n)| n > 0).collect();
+        used.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let hot = used.iter().take(self.keep).take_while(|&&(_, n)| n > 1).count();
+        self.store.keep_used(li, &used[..hot]);
+        let used: Vec<(usize, usize)> = used.iter().map(|&(e, _)| (e, e)).collect();
+        self.load(rec, li, &used, dst, slices)
+    }
 }
 
 fn be(e: ocak_vk::VkError) -> EngineError {
@@ -310,62 +369,6 @@ fn with_free_ram(mut p: RamBudgetPolicy, free: u64) -> RamBudgetPolicy {
         p.max_bytes = p.max_bytes.max(free.saturating_sub(p.reserve_bytes));
     }
     p
-}
-
-impl VkExec {
-    /// Fills the VRAM cache of disk layer `li` after its lookup of `count` ids has been recorded.
-    pub(super) fn disk_fill(
-        &self,
-        rec: &mut Recorder<'_>,
-        li: usize,
-        cache: &ExpertCache,
-        count: u32,
-        slices: &[u64],
-    ) -> Result<(), EngineError> {
-        let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-        let io = io.as_mut().expect("disk layer without its store");
-        let words = 1 + 2 * count as usize;
-        rec.copy_to_host(&self.cache_misses, 0, &io.back, 0, words as u64 * 4);
-        rec.flush().map_err(be)?;
-        let w = io.words(words);
-        let n = (w[0] as usize).min(count as usize);
-        let missing: Vec<(usize, usize)> = w[1..1 + 2 * n].chunks_exact(2).map(|p| (p[0] as usize, p[1] as usize)).collect();
-        let dst: Vec<&Buffer> = cache.bufs.iter().collect();
-        let r = io.load(rec, li, &missing, &dst, slices);
-        if r.is_err() {
-            // The lookup already counts the missing experts as present: forget them all.
-            rec.fill_zero(&cache.state);
-            let _ = rec.flush();
-        }
-        r
-    }
-
-    /// Puts the experts of disk layer `li` that the `batch` rows of `moe_list` use into the staging buffers `dst`.
-    pub(super) fn disk_stage(
-        &self,
-        rec: &mut Recorder<'_>,
-        li: usize,
-        batch: u32,
-        dst: &[&Buffer],
-        slices: &[u64],
-    ) -> Result<(), EngineError> {
-        let n_expert = self.cfg.moe.as_ref().map_or(0, |m| m.n_expert);
-        let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
-        let io = io.as_mut().expect("disk layer without its store");
-        rec.copy_to_host(&self.moe_list, 0, &io.back, 0, n_expert as u64 * 4);
-        rec.flush().map_err(be)?;
-        let rows = io.words(n_expert);
-        if batch >= WHOLE_LAYER_ROWS && io.load_layer(&self.ctx, rec, li, self.cfg.n_layer - 1, &rows, dst)? {
-            return Ok(());
-        }
-        // The answer goes on with the experts that the prompt used most: those come first and stay in RAM.
-        let mut used: Vec<(usize, u32)> = rows.into_iter().enumerate().filter(|&(_, n)| n > 0).collect();
-        used.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
-        let hot = used.iter().take(io.keep).take_while(|&&(_, n)| n > 1).count();
-        io.store.keep_used(li, &used[..hot]);
-        let used: Vec<(usize, usize)> = used.iter().map(|&(e, _)| (e, e)).collect();
-        io.load(rec, li, &used, dst, slices)
-    }
 }
 
 #[cfg(test)]

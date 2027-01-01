@@ -576,7 +576,7 @@ pub(super) fn kv_page_bytes(cfg: &ModelConfig, q8: bool, pair_words: u64, per_la
 /// The largest batch in which `VkExec` prefills a MoE model with `in_host` bytes of experts outside VRAM.
 #[cfg(feature = "vulkan")]
 fn vk_moe_batch(backend: BackendKind, in_host: u64) -> Option<usize> {
-    matches!(backend, BackendKind::Vulkan).then(|| crate::vk_exec::disk::largest_batch(in_host))
+    matches!(backend, BackendKind::Vulkan).then(|| crate::expert_disk::largest_batch(in_host))
 }
 
 #[cfg(not(feature = "vulkan"))]

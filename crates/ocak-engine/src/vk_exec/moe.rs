@@ -434,6 +434,23 @@ impl VkExec {
         Ok(())
     }
 
+    /// Puts the experts of disk layer `li` that the `batch` rows of `moe_list` use into the staging buffers `dst`.
+    fn disk_stage(
+        &self,
+        rec: &mut ocak_vk::Recorder<'_>,
+        li: usize,
+        batch: u32,
+        dst: &[&Buffer],
+        slices: &[u64],
+    ) -> Result<(), EngineError> {
+        let n_expert = self.cfg.moe.as_ref().map_or(0, |m| m.n_expert);
+        let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+        let io = io.as_mut().expect("disk layer without its store");
+        // The model's last layer is mostly run for one row alone.
+        let last = self.cfg.n_layer - 1;
+        io.stage(&self.ctx, rec, (li, last), batch, (&self.moe_list, n_expert), dst, slices)
+    }
+
     /// The lookup of `count` routed ids from `id_off` on in a layer's cache, and the copies of the missing experts from host
     /// memory (`srcs`) or the model file.
     #[allow(clippy::too_many_arguments)]
@@ -453,7 +470,9 @@ impl VkExec {
         if moe.on_disk {
             rec.moe_cache_resolve_at(ids, id_off, &cache.state, slots, misses, count, n_exp, cache.slots);
             rec.barrier();
-            return self.disk_fill(rec, li, cache, count, slices);
+            let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
+            let io = io.as_mut().expect("disk layer without its store");
+            return io.fill(rec, li, cache, misses, count, slices);
         }
         if id_off == 0 {
             cache.record(rec, ids, slots, misses, count, n_exp, srcs, slices);

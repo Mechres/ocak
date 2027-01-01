@@ -461,7 +461,7 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     };
     let uma_over = gpu && free.uma && host.is_some_and(|h| uma_total_bytes > h);
     let over = uma_over || room.is_some_and(|r| host_bytes > r);
-    // `vk_exec::disk`: a model with experts larger than all of the RAM reads them from the file, if each layer can keep
+    // `expert_disk`: a model with experts larger than all of the RAM reads them from the file, if each layer can keep
     // the experts of one token in VRAM.
     let on_disk = over
         && pinned

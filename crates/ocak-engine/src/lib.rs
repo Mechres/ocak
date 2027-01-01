@@ -24,6 +24,8 @@ pub mod drafter;
 pub mod engine;
 pub mod exec;
 pub mod expert_cache;
+#[cfg(feature = "vulkan")]
+mod expert_disk;
 pub mod fit;
 mod gemma_encoder;
 #[cfg(feature = "vulkan")]

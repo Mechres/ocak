@@ -3,7 +3,8 @@
 //! Shares `NemotronHCfg` with `nemotron_h_exec.rs` (CPU reference). Mamba2 layers use the `mamba2_conv` and
 //! `mamba2_scan` kernels (the scan carries the `D` skip and the `silu(z)` gate), attention layers the paged GQA
 //! kernels without RoPE, and MoE layers the squared-ReLU expert path of `nemochonk_vk.rs`: routed experts in VRAM,
-//! in host memory (GTT, with an `ExpertCache` of VRAM slots) or, past the GTT cap, on the CPU from the mmap'd file.
+//! in host memory (GTT, with an `ExpertCache` of VRAM slots) or, past the GTT cap, on the CPU from the mmap'd file. With
+//! experts larger than the RAM (`OCAK_EXPERT_DISK_CACHE`) the cache is filled from the model file instead (`expert_disk`).
 
 use std::sync::Arc;
 
@@ -11,7 +12,8 @@ use ocak_gguf::{GgufFile, TensorInfo};
 use ocak_vk::{Buffer, VkContext};
 
 use crate::exec::{EngineError, Executor, Out, SlotStep};
-use crate::expert_cache::ExpertCache;
+use crate::expert_cache::{ExpertCache, MAX_IDS, MAX_SLOTS};
+use crate::expert_disk::{DiskIo, DiskMode};
 use crate::nemochonk_vk::{cpu_latent_experts, upload_experts, upload_f32, upload_weight, WeightBuf};
 use crate::nemotron_h_exec::{routed_experts, NemotronHCfg, NhKind};
 use crate::seq_store::{RowSeq, SeqShape, SeqStore, PAGE_TOKENS, SLOT_CAP0};
@@ -51,6 +53,8 @@ enum MoeStorage {
         u_slice: u64,
         d_slice: u64,
         in_gtt: bool,
+        /// Read from the model file (`NemotronHVkExec::disk`): the expert buffers above are empty stand-ins.
+        on_disk: bool,
         cache: Option<ExpertCache>,
     },
     /// Layers past VRAM + the GTT cap run their routed experts on the CPU from the mmap'd GGUF.
@@ -161,11 +165,44 @@ pub struct NemotronHVkExec {
     /// Lazy per-Mamba-layer rollback snapshots for multi-token speculative verification (prompt lookup / draft model).
     rec_snaps: Option<Vec<(Buffer, Buffer)>>,
     b: VkScratch,
+    /// Experts read from the model file, and the VRAM buffers in which a prompt batch finds a whole layer of them.
+    disk: Option<(DiskIo, Vec<Buffer>)>,
     last_logits: Vec<f32>,
     last_hidden: Vec<f32>,
 }
 
 const VERIFY_MAX: usize = 4;
+
+/// A layer's expert tensors, in the order of its `ExpertCache` buffers (the gate only for Granite).
+const EXPERT_TENSORS: [&str; 3] = ["ffn_up_exps.weight", "ffn_gate_exps.weight", "ffn_down_exps.weight"];
+
+/// Which MoE layers stay in VRAM (true) when the others are read from the file, and how many experts (at most `target`) each
+/// of those caches there. `bytes`, `n_exp`: of each layer. None if the caches could not hold the experts of one token.
+fn disk_plan(bytes: &[u64], n_exp: &[u64], n_used: usize, room: u64, target: usize) -> Option<(Vec<bool>, usize)> {
+    let per_exp = bytes.iter().zip(n_exp).map(|(b, n)| b / n).max().filter(|&b| b > 0)?;
+    let fewest = n_exp.iter().min().map_or(0, |&n| n as usize);
+    let most = target.min(fewest).min(MAX_SLOTS).max(n_used);
+    let mut left = room;
+    let mut in_vram: Vec<bool> = bytes
+        .iter()
+        .map(|&b| {
+            let fits = b <= left;
+            left -= if fits { b } else { 0 };
+            fits
+        })
+        .collect();
+    loop {
+        let on_disk = in_vram.iter().filter(|&&v| !v).count() as u64;
+        let slots = (left / per_exp).checked_div(on_disk).unwrap_or(0) as usize;
+        match in_vram.iter().rposition(|&v| v) {
+            Some(j) if slots < most => {
+                in_vram[j] = false;
+                left += bytes[j];
+            }
+            _ => return (slots >= n_used && n_used <= MAX_IDS).then_some((in_vram, slots.min(most))),
+        }
+    }
+}
 
 impl NemotronHVkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
@@ -175,7 +212,16 @@ impl NemotronHVkExec {
         let env_usize = |k: &str| std::env::var(k).ok().and_then(|s| s.parse::<usize>().ok());
         // 1024 against 512 on an RX 6700 XT: Cascade-3 1141 / 852 tok/s, Bolt 524 / 441 (8K-token prompts). 2048 gives
         // Cascade-3 another 10% (1256) but Bolt only 453, and its scratch costs a resident layer.
-        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(1024).clamp(16, 2048).min(max_ctx.max(16));
+        // Experts read from the file are read once per batch, so there the largest is best.
+        let all_experts: u64 = g.tensors.iter().filter(|t| t.name.contains("_exps.")).map(|t| t.n_bytes).sum();
+        let disk_mode = if ctx.is_integrated() { DiskMode::Off } else { DiskMode::from_env() };
+        let wants_disk = |in_host: u64| {
+            let free = crate::gpu_mem::free_host_visible(&ctx).saturating_sub(crate::gpu_mem::host_reserve(1536));
+            in_host > 0 && disk_mode.wants(in_host, free, ocak_sysfs::amdgpu::host_memory().total_bytes)
+        };
+        let disk_likely = wants_disk(all_experts.saturating_sub(crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes())));
+        let pb = env_usize("OCAK_NEMOTRON_PB").unwrap_or(if disk_likely { 2048 } else { 1024 });
+        let pb = pb.clamp(16, 2048).min(max_ctx.max(16));
         let split_layers = env_usize("OCAK_NEMOTRON_PREFILL_SPLIT").unwrap_or(8).max(1);
         let decode_split = env_usize("OCAK_NEMOTRON_SPLIT").unwrap_or(6);
         let hd_ssm = cfg.ssm_head_dim();
@@ -360,12 +406,44 @@ impl NemotronHVkExec {
             vram_left += moe_bytes[j];
             gtt_left -= moe_bytes[j];
         }
+        let cache_slots = slots_for(&tier, vram_left);
+        let mut cache_slots = if cache_slots >= n_used { cache_slots } else { 0 };
+        let in_host = tier.iter().zip(&moe_bytes).filter(|t| *t.0 != 0).map(|t| t.1).sum();
+        let mut stage_bytes = Vec::new();
+        if wants_disk(in_host) {
+            let tensors = |s: &str| moe_layers.iter().filter_map(|&i| op_t(i, s)).collect::<Vec<_>>();
+            stage_bytes = EXPERT_TENSORS
+                .iter()
+                .filter_map(|s| tensors(s).iter().map(|t| t.n_bytes).max())
+                .collect();
+            let shapes_ok = EXPERT_TENSORS
+                .iter()
+                .flat_map(|s| tensors(s))
+                .all(|t| t.ne[0].is_multiple_of(32) && (t.n_bytes / t.ne[2].max(1)).is_multiple_of(16));
+            let room = free_vram.saturating_sub(reserve + trunk + stage_bytes.iter().sum::<u64>());
+            let can = shapes_ok && ctx.try_begin().is_ok_and(|r| r.can_split());
+            match disk_plan(&moe_bytes, &moe_nexp, n_used, room, slot_target).filter(|_| can) {
+                Some((in_vram, slots)) => {
+                    tier = in_vram.iter().map(|&v| if v { 0 } else { 3 }).collect();
+                    cache_slots = slots;
+                }
+                None => eprintln!("ocak: expert disk mode is not possible here (too little free VRAM, or the driver)"),
+            }
+        }
         let count = |t: u8| tier.iter().filter(|&&x| x == t).count();
         let gtt_moe = count(1);
-        let cache_slots = slots_for(&tier, vram_left);
-        let cache_slots = if cache_slots >= n_used { cache_slots } else { 0 };
+        let disk = if count(3) > 0 {
+            let on_disk: Vec<usize> = moe_layers.iter().zip(&tier).filter(|t| *t.1 == 3).map(|t| *t.0).collect();
+            let names: Vec<&str> = EXPERT_TENSORS.into_iter().filter(|s| op_t(on_disk[0], s).is_some()).collect();
+            let name = |i: usize, s: &str| cfg.tensor_name(i, s);
+            let io = DiskIo::new(&ctx, &g, (cfg.n_layer, n_used, n_exp), &name, &names, &on_disk, 0..0, None)?;
+            let stage = stage_bytes.iter().map(|&b| mk_dev(b)).collect::<Result<Vec<_>, _>>()?;
+            Some((io, stage))
+        } else {
+            None
+        };
         eprintln!(
-            "ocak: {} vk: {} layers ({} Mamba2, {} attention, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU), max_ctx={}, pb={}",
+            "ocak: {} vk: {} layers ({} Mamba2, {} attention, {} MoE: {} VRAM + {} GTT [{} LRU slots/layer] + {} CPU + {} disk), max_ctx={}, pb={}",
             cfg.arch,
             cfg.n_layer,
             cfg.n_mamba_layers(),
@@ -375,6 +453,7 @@ impl NemotronHVkExec {
             gtt_moe,
             cache_slots,
             count(2),
+            count(3),
             max_ctx,
             pb
         );
@@ -438,6 +517,34 @@ impl NemotronHVkExec {
                             up_ti: up_ti.clone(),
                             down_ti: down_ti.clone(),
                         }
+                    } else if tier[j] == 3 {
+                        let stand_in = |t: &TensorInfo| -> Result<(WeightBuf, u64), EngineError> {
+                            let w = WeightBuf {
+                                buf: mk_dev(0)?,
+                                ty: ocak_vk::WType::from_ggml(t.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?,
+                                k: t.ne[0] as u32,
+                                m: t.ne[1] as u32,
+                            };
+                            Ok((w, t.n_bytes / t.ne[2].max(1)))
+                        };
+                        let gate_exps = gate_ti.map(stand_in).transpose()?;
+                        let ((up_exps, u_slice), (down_exps, d_slice)) = (stand_in(up_ti)?, stand_in(down_ti)?);
+                        let slices: Vec<u64> = [Some(u_slice), gate_exps.as_ref().map(|t| t.1), Some(d_slice)]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        let cache = ExpertCache::new(&ctx, &slices, up_ti.ne[2] as usize, cache_slots)
+                            .ok_or_else(|| EngineError::Backend("expert disk mode: no VRAM left for the expert caches".into()))?;
+                        MoeStorage::Gpu {
+                            gate_exps,
+                            up_exps,
+                            down_exps,
+                            u_slice,
+                            d_slice,
+                            in_gtt: false,
+                            on_disk: true,
+                            cache: Some(cache),
+                        }
                     } else {
                         let gtt = tier[j] == 1;
                         let (up_exps, u_slice, u_gtt) = upload_experts(&ctx, &g, up_ti, gtt)?;
@@ -461,6 +568,7 @@ impl NemotronHVkExec {
                             u_slice,
                             d_slice,
                             in_gtt,
+                            on_disk: false,
                             cache,
                         }
                     };
@@ -520,6 +628,7 @@ impl NemotronHVkExec {
             rows: Vec::new(),
             rec_snaps: None,
             b,
+            disk,
         };
         exec.reset_recurrent()?;
         // The CPU layers' experts are read from the mapped file: fetch them now, not during the first answer.
@@ -544,9 +653,14 @@ impl NemotronHVkExec {
 
     /// The FFN's hidden values in `x`: `silu(gate) * x` with a gate, else `relu(x)^2`.
     fn act(rec: &mut ocak_vk::Recorder<'_>, gate: Option<&Buffer>, x: &Buffer, n: u32) {
+        Self::act_at(rec, gate, x, 0, n);
+    }
+
+    /// `act` for the `n` values from `off` on.
+    fn act_at(rec: &mut ocak_vk::Recorder<'_>, gate: Option<&Buffer>, x: &Buffer, off: u64, n: u32) {
         match gate {
-            Some(g) => rec.swiglu(g, 0, x, 0, x, 0, n),
-            None => rec.relu2_clamp(x, 0, x, 0, n, 0.0),
+            Some(g) => rec.swiglu(g, off, x, off, x, off, n),
+            None => rec.relu2_clamp(x, off, x, off, n, 0.0),
         }
     }
 
@@ -849,6 +963,7 @@ impl NemotronHVkExec {
                             u_slice,
                             d_slice,
                             in_gtt,
+                            on_disk,
                             cache,
                         } => {
                             let (din, ffe, dout) = (up_exps.k, up_exps.m, down_exps.m);
@@ -857,17 +972,29 @@ impl NemotronHVkExec {
                                 rec.moe_group(&self.b.top_ids, &self.b.moe_list, bt * n_used, n_exp, bt);
                                 rec.barrier();
                                 let list = Some(&self.b.moe_list);
-                                let up = (up_exps, *u_slice, &self.b.e_up);
-                                let gate = gate_exps.as_ref().map(|(w, slice)| (w, *slice, &self.b.e_gate));
-                                for (w, slice, y) in [Some(up), gate].into_iter().flatten() {
-                                    rec.qmm_grouped(w.ty, &w.buf, 0, slice, x_e, 0, din, n_used, bt, y, 0, w.k, w.m, n_exp, list, bt);
+                                let mut bufs = (&up_exps.buf, gate_exps.as_ref().map(|t| &t.0.buf), &down_exps.buf);
+                                if let Some((io, stage)) = self.disk.as_mut().filter(|_| *on_disk) {
+                                    let dst: Vec<&Buffer> = stage.iter().collect();
+                                    let slices = [Some(*u_slice), gate_exps.as_ref().map(|t| t.1), Some(*d_slice)];
+                                    let slices: Vec<u64> = slices.into_iter().flatten().collect();
+                                    let last = c.n_layer - usize::from(!need_last_ffn);
+                                    let counts = (&self.b.moe_list, n_exp as usize);
+                                    io.stage(&self.ctx, &mut rec, (li, last), bt, counts, &dst, &slices)?;
+                                    bufs = (dst[0], gate_exps.as_ref().map(|_| dst[1]), dst[dst.len() - 1]);
+                                    // That waited for everything before it.
+                                    paced_layers = 0;
+                                }
+                                let up = (up_exps, bufs.0, *u_slice, &self.b.e_up);
+                                let gate = gate_exps.as_ref().zip(bufs.1).map(|((w, slice), b)| (w, b, *slice, &self.b.e_gate));
+                                for (w, buf, slice, y) in [Some(up), gate].into_iter().flatten() {
+                                    rec.qmm_grouped(w.ty, buf, 0, slice, x_e, 0, din, n_used, bt, y, 0, w.k, w.m, n_exp, list, bt);
                                 }
                                 rec.barrier();
                                 Self::act(&mut rec, e_gate, &self.b.e_up, bt * n_used * ffe);
                                 rec.barrier();
                                 rec.qmm_grouped(
                                     down_exps.ty,
-                                    &down_exps.buf,
+                                    bufs.2,
                                     0,
                                     *d_slice,
                                     &self.b.e_up,
@@ -883,6 +1010,63 @@ impl NemotronHVkExec {
                                     list,
                                     bt,
                                 );
+                            } else if let (true, Some((io, _)), Some(cc)) = (*on_disk, self.disk.as_mut(), cache) {
+                                let (ids, slots, misses) = (&self.b.top_ids, &self.b.cache_ids, &self.b.cache_misses);
+                                let slices = [Some(*u_slice), gate_exps.as_ref().map(|t| t.1), Some(*d_slice)];
+                                let slices: Vec<u64> = slices.into_iter().flatten().collect();
+                                let down_i = slices.len() - 1;
+                                // The experts of a group of tokens are used before the next lookup may evict them.
+                                let group = cc.group_tokens(n_used);
+                                for t0 in (0..bt).step_by(group as usize) {
+                                    let t1 = (t0 + group).min(bt);
+                                    let count = (t1 - t0) * n_used;
+                                    rec.moe_cache_resolve_at(ids, t0 * n_used, &cc.state, slots, misses, count, n_exp, cc.slots);
+                                    rec.barrier();
+                                    io.fill(&mut rec, li, cc, misses, count, &slices)?;
+                                    let up = (up_exps, *u_slice, &cc.bufs[0], &self.b.e_up);
+                                    let gate = gate_exps.as_ref().map(|(w, slice)| (w, *slice, &cc.bufs[1], &self.b.e_gate));
+                                    for (w, slice, src, y) in [Some(up), gate].into_iter().flatten() {
+                                        for t in t0..t1 {
+                                            let (x_off, y_off) = ((t * din) as u64, (t * n_used * ffe) as u64);
+                                            rec.qmv_id_batch(
+                                                w.ty,
+                                                src,
+                                                slots,
+                                                t * n_used,
+                                                n_used,
+                                                x_e,
+                                                x_off,
+                                                0,
+                                                y,
+                                                y_off,
+                                                w.k,
+                                                w.m,
+                                                slice,
+                                            );
+                                        }
+                                    }
+                                    rec.barrier();
+                                    Self::act_at(&mut rec, e_gate, &self.b.e_up, (t0 * n_used * ffe) as u64, count * ffe);
+                                    rec.barrier();
+                                    for t in t0..t1 {
+                                        rec.qmv_id_batch(
+                                            down_exps.ty,
+                                            &cc.bufs[down_i],
+                                            slots,
+                                            t * n_used,
+                                            n_used,
+                                            &self.b.e_up,
+                                            (t * n_used * ffe) as u64,
+                                            ffe,
+                                            &self.b.e_tmp,
+                                            (t * n_used * dout) as u64,
+                                            down_exps.k,
+                                            down_exps.m,
+                                            *d_slice,
+                                        );
+                                    }
+                                    rec.barrier();
+                                }
                             } else {
                                 // One resolve maps every routed entry of the chunk to a distinct slot (at most 32 per call).
                                 let cached = cache.as_ref().filter(|cc| *in_gtt && bt * n_used <= cc.slots.min(32));
@@ -1224,6 +1408,13 @@ impl NemotronHVkExec {
 }
 
 impl Executor for NemotronHVkExec {
+    fn adapt_memory_pressure(&mut self) -> Result<(), EngineError> {
+        if let Some((io, _)) = &mut self.disk {
+            io.adapt_memory();
+        }
+        Ok(())
+    }
+
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let mut t = crate::expert_cache::CacheTotals::default();
         let mut any = false;
@@ -1422,6 +1613,19 @@ impl Executor for NemotronHVkExec {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn disk_plan_fills_the_caches_first() {
+        // Bolt: layers with different numbers of experts. Two of them make room for the caches of the others.
+        let (bytes, n_exp) = ([800u64, 400, 800, 800], [128u64, 64, 128, 128]);
+        let (in_vram, slots) = disk_plan(&bytes, &n_exp, 4, 2000, 24).unwrap();
+        assert_eq!((in_vram, slots), (vec![true, true, false, false], 24));
+        // Little room: every layer has a cache, and none if it cannot hold one token's experts.
+        let (in_vram, slots) = disk_plan(&bytes, &n_exp, 4, 240, 24).unwrap();
+        assert!(in_vram.iter().all(|v| !v) && slots == 10, "{in_vram:?} {slots}");
+        assert!(disk_plan(&bytes, &n_exp, 12, 240, 24).is_none());
+        assert!(disk_plan(&[], &[], 4, 240, 24).is_none());
+    }
 
     /// Time of a step with 1..4 rows (rows from different texts), an estimate for batched slots.
     #[test]

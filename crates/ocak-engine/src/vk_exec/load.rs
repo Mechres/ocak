@@ -1,7 +1,7 @@
 //! Loading: weights to the GPU, and the choices made for the device.
 
-use super::disk::DiskMode;
 use super::*;
+use crate::expert_disk::{self, DiskIo, DiskMode};
 
 /// Prefill batch, at most `most`, of a model whose batch buffers take `row_bytes` per token, with `free` bytes of VRAM left.
 /// `ring_chunk`: sliding-window layers keep a ring of pages, which has room for the window and this many tokens; a larger
@@ -540,7 +540,7 @@ impl VkExec {
                     .then(|| {
                         let batch = ((PREFILL_BATCH_DISK - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
                         let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
-                        disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
+                        expert_disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
                     })
                     .flatten();
                 let grouped = |n: &&str| {
@@ -600,12 +600,14 @@ impl VkExec {
                 ));
             }
             let names: Vec<&str> = stage_names.into_iter().filter(|n| !n.is_empty()).collect();
-            Some(disk::DiskIo::new(
+            let m = cfg.moe.as_ref().expect("disk mode without MoE");
+            Some(DiskIo::new(
                 &ctx,
                 &g,
-                &cfg,
+                (cfg.n_layer, m.n_used, m.n_expert),
+                &|i, n| format!("blk.{i}.{n}"),
                 &names,
-                resident_layers..span.end,
+                &(resident_layers..span.end).collect::<Vec<_>>(),
                 span.clone(),
                 split_ref,
             )?)
