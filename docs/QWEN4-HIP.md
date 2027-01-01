@@ -1218,7 +1218,8 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   64-column tile, 4 columns per thread (the Vulkan grouped Q4_K layout); one weight tile feeds twice
   the columns, halving weight loads, unpack and shared stores per output. Keeps the X2 two-kblock
   prefetch and the same per-output summation order (bitwise vs single-block `qmmg_q4_k`).
-  `OCAK_HIP_QMMG_Q4K_W64=0` restores `qmmg_q4_k_x2`; grid.z uses the 64-column tile count.
+  `OCAK_HIP_QMMG_Q4K_W64=0` restores `qmmg_q4_k_x2`; grid.z uses the 64-column tile count. Expert batches below 256
+  tokens keep the 32-column tile, where the wide one was up to 17% slower (LFM2.5 8B, MiniCPM5 15B).
 - **Measured (IQ4 6200 event kernel profile)**: `qmmg_q4_k_x2` 441.5 -> `qmmg_q4_k_w64`
   **397.4 ms** (-10.0%), kernel total 4349.9 -> **4300.5 ms** (-49.4 ms); gap to VK `qmmqg_q4_k`
   (370.4 ms) is now ~27 ms (1.07x). 3-run IQ4 6200 kernel total 4276.8 ms (4283.5 / 4276.8 /

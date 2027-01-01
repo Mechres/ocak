@@ -5955,7 +5955,7 @@ fn qmmg_x2_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_HIP_QMMG_X2").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
-/// True when the 64-column-tile Q4_K grouped kernel is used (`OCAK_HIP_QMMG_Q4K_W64=0` restores
+/// True when the 64-column-tile Q4_K grouped kernel may be used for large batches (`OCAK_HIP_QMMG_Q4K_W64=0` restores
 /// the 32-column `qmmg_q4_k_x2`).
 fn qmmg_q4k_w64_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -8277,7 +8277,9 @@ impl HipMoeOps {
     ) -> Result<bool, HipError> {
         // Double-buffered two-kblock variants (deeper GTT load prefetch); `OCAK_HIP_QMMG_X2=0` disables.
         let x2 = x2_override.unwrap_or_else(qmmg_x2_enabled) && (k / 32).is_multiple_of(2);
-        let wide64 = x2 && ty == HipWType::Q4K && qmmg_q4k_w64_enabled();
+        // With few columns per expert most of a 64-column tile is empty (LFM2.5 8B: -17% at 43 tokens, +7% at 452).
+        let min_cols = if list.is_some() { 256 } else { 64 };
+        let wide64 = x2 && ty == HipWType::Q4K && (x2_override.is_some() || cols >= min_cols) && qmmg_q4k_w64_enabled();
         let func = match ty {
             HipWType::NVFP4 if (k / 32).is_multiple_of(2) && std::env::var_os("OCAK_HIP_QMMG_X1").is_none() => &self.qmmg_nvfp4_x2,
             HipWType::NVFP4 => &self.qmmg_nvfp4,
