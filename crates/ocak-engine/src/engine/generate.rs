@@ -140,7 +140,8 @@ impl NativeEngine {
     /// arriving during a long answer does not wait for its end. Nothing is evaluated again and the output does not
     /// change. Only for models where `can_hand_over` is true; others, and requests with images
     /// where slots do not take them (`needs_solo`), run to the end.
-    /// `on_chunk` also gets the log-probabilities recorded so far.
+    /// `on_chunk` also gets the log-probabilities recorded so far. While a long prompt is read it may be called with an empty
+    /// piece, between two chunks: returning `false` ends the request there, and the part read so far stays reusable.
     pub fn generate_yielding<F>(&mut self, req: &GenRequest, on_chunk: F, yield_now: &dyn Fn() -> bool) -> Result<Generated, EngineError>
     where
         F: FnMut(u32, &str, &[TokenLogprob]) -> bool,
@@ -319,7 +320,7 @@ impl NativeEngine {
         &mut self,
         req: &GenRequest,
         prompt_tokens: Option<&[u32]>,
-        on_chunk: F,
+        mut on_chunk: F,
         yield_now: Option<&dyn Fn() -> bool>,
     ) -> Result<Generated, EngineError>
     where
@@ -485,19 +486,27 @@ impl NativeEngine {
             bounds.push(prompt_len);
             let snap_plan = self.linear_snaps_plan(&tokens, cache_n);
             self.exec.plan_linear_snaps(snap_plan);
+            // Only the server's callback takes empty pieces, and only a linear state can end anywhere in the prompt.
+            let may_stop = yield_now.is_some() && self.cfg.is_hybrid && !self.rec_ok && self.linear_reuse();
+            let mut stop = || may_stop && !on_chunk(0, "", &[]);
+            let mut read = prompt_len;
             for &seg_end in &bounds {
                 let is_last = seg_end == prompt_len;
                 let seg = &tokens[seg_start..seg_end];
-                let res: Result<(), EngineError> = if collect_mtp && seg_end > win_start {
-                    match self.exec.forward_batch_collect_hiddens_tail(seg, seg_start, &pages, 256) {
-                        Ok(h) => {
+                let res: Result<usize, EngineError> = if collect_mtp && seg_end > win_start {
+                    let out = Out {
+                        logits: true,
+                        hidden: true,
+                    };
+                    match self.exec.forward_batch_until(seg, seg_start, &pages, out, Some(256), &mut stop) {
+                        Ok((n, h)) => {
                             if h.len() == seg.len() {
                                 let skip = win_start.saturating_sub(seg_start);
                                 tail_rows.extend(h.into_iter().skip(skip));
                             } else {
                                 rows_ok = false;
                             }
-                            Ok(())
+                            Ok(n)
                         }
                         Err(e) => Err(e),
                     }
@@ -516,14 +525,21 @@ impl NativeEngine {
                     // One token goes through the decode step, which records the drafter's rows only when asked to.
                     #[cfg(feature = "vulkan")]
                     self.exec.set_tap_steps(self.dflash.is_some());
-                    let r = self.exec.forward_batch(seg, seg_start, &pages, out);
+                    let r = self.exec.forward_batch_until(seg, seg_start, &pages, out, None, &mut stop);
                     self.exec.set_tap_steps(false);
-                    r
+                    r.map(|(n, _)| n)
                 };
-                if let Err(e) = res {
-                    self.exec.take_linear_snaps();
-                    self.pager.release(&pages);
-                    return Err(e);
+                let n = match res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.exec.take_linear_snaps();
+                        self.pager.release(&pages);
+                        return Err(e);
+                    }
+                };
+                if n < seg.len() {
+                    read = seg_start + n;
+                    break;
                 }
                 if !is_last {
                     // Recurrent snapshots are keyed by page; the Qwen4 linear-state point need not be page-aligned.
@@ -545,6 +561,28 @@ impl NativeEngine {
             }
             for (at, pinned, state) in self.exec.take_linear_snaps() {
                 self.linear_snaps.add(&tokens, at, pinned, state);
+            }
+            if read < prompt_len {
+                // Cancelled on the way: the executor holds exactly the part that was read, which becomes the live sequence.
+                eprintln!("ocak: request cancelled after {read} of {prompt_len} prompt tokens");
+                self.pager.release(&pages);
+                tokens.truncate(read);
+                let keep = self.linear_snap.take().filter(|(st, _)| tokens.starts_with(st));
+                self.linear_snap = mid_snap.or(keep);
+                self.linear_cached = tokens;
+                return Ok(Generated::Done(GenResult {
+                    text: String::new(),
+                    tokens: Vec::new(),
+                    logprobs: Vec::new(),
+                    finish_reason: FinishReason::Cancelled,
+                    stop_sequence: None,
+                    timings: Timings {
+                        prompt_n: read,
+                        cache_n,
+                        prompt_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
+                        ..Timings::default()
+                    },
+                }));
             }
             if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
                 let n_rows = prompt_len - 1 - win_start;

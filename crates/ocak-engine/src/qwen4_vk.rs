@@ -5477,36 +5477,9 @@ impl Executor for Qwen4VkExec {
         r
     }
 
-    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        if std::env::var("OCAK_QWEN4_NOBATCH").is_ok() {
-            for (i, &t) in tokens.iter().enumerate() {
-                self.run(&[t], pos0 + i, out.logits && i + 1 == tokens.len())?;
-            }
-            return Ok(());
-        }
-        let lent = self.lend_for(tokens.len())?;
-        let mut at = 0;
-        let mut r = Ok(());
-        while at < tokens.len() {
-            let end = (at + self.pb).min(tokens.len());
-            let last = end == tokens.len();
-            self.want_h = last && out.hidden && out.logits;
-            r = self
-                .keep_before(pos0 + at..pos0 + end)
-                .and_then(|()| self.run(&tokens[at..end], pos0 + at, last && out.logits));
-            self.want_h = false;
-            if r.is_ok() && !last {
-                r = self.snap_between(pos0 + end, pos0 + (end + self.pb).min(tokens.len()));
-            }
-            if r.is_err() {
-                break;
-            }
-            at = end;
-        }
-        if lent && r.is_err() {
-            self.unlend(false)?;
-        }
-        r
+    fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.forward_batch_until(tokens, pos0, page_table, out, None, &mut || false)
+            .map(|_| ())
     }
 
     fn forward_verify_logits(
@@ -5682,27 +5655,55 @@ impl Executor for Qwen4VkExec {
         &mut self,
         tokens: &[u32],
         pos0: usize,
-        _page_table: &[u32],
+        page_table: &[u32],
         tail: usize,
     ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let out = Out {
+            logits: true,
+            hidden: true,
+        };
+        self.forward_batch_until(tokens, pos0, page_table, out, Some(tail), &mut || false)
+            .map(|(_, rows)| rows)
+    }
+
+    /// Every chunk is waited for and leaves the KV, the recurrent states and the token history at its last token, so a
+    /// prompt can end after any of them.
+    fn forward_batch_until(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        _page_table: &[u32],
+        out: Out,
+        tail: Option<usize>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(usize, Vec<Vec<f32>>), EngineError> {
         let total = tokens.len();
+        if tail.is_none() && std::env::var("OCAK_QWEN4_NOBATCH").is_ok() {
+            for (i, &t) in tokens.iter().enumerate() {
+                self.run(&[t], pos0 + i, out.logits && i + 1 == total)?;
+            }
+            return Ok((total, Vec::new()));
+        }
         let hw = {
             let (n, streams, _, _, _, _) = self.cpu.dims();
             n * streams
         };
-        let from = total.saturating_sub(tail);
+        let from = total.saturating_sub(tail.unwrap_or(0));
         let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
         let lent = self.lend_for(total)?;
         let mut at = 0;
         let mut r = Ok(());
         while at < total {
+            if at > 0 && stop() {
+                break;
+            }
             let end = (at + self.pb).min(total);
             let last = end == total;
             self.collect_from = (end > from).then(|| from.max(at) - at);
-            self.want_h = last;
+            self.want_h = last && out.hidden && out.logits;
             r = self
                 .keep_before(pos0 + at..pos0 + end)
-                .and_then(|()| self.run(&tokens[at..end], pos0 + at, last));
+                .and_then(|()| self.run(&tokens[at..end], pos0 + at, last && out.logits));
             let f = self.collect_from.take();
             self.want_h = false;
             if r.is_err() {
@@ -5721,10 +5722,11 @@ impl Executor for Qwen4VkExec {
             }
             at = end;
         }
-        if lent && r.is_err() {
+        // No short call follows a prompt that ended early, so the lent VRAM goes back here.
+        if lent && at < total {
             self.unlend(false)?;
         }
-        r.map(|()| rows)
+        r.map(|()| (at, rows))
     }
 
     fn prefill_chunk_tokens(&self) -> usize {

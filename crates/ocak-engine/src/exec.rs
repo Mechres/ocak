@@ -217,6 +217,28 @@ pub trait Executor: Send {
             },
         )
     }
+    /// `forward_batch`, or with `tail` `forward_batch_collect_hiddens_tail`, that asks `stop` between two internal chunks
+    /// and ends there when it returns true. Returns how many tokens it evaluated, with the hidden rows of a full run. After
+    /// a stop the caches and recurrent state must be those of a sequence that ends at the last evaluated token. An executor
+    /// that cannot promise this keeps the default, which never asks.
+    fn forward_batch_until(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        page_table: &[u32],
+        out: Out,
+        tail: Option<usize>,
+        _stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(usize, Vec<Vec<f32>>), EngineError> {
+        let rows = match tail {
+            Some(tail) => self.forward_batch_collect_hiddens_tail(tokens, pos0, page_table, tail)?,
+            None => {
+                self.forward_batch(tokens, pos0, page_table, out)?;
+                Vec::new()
+            }
+        };
+        Ok((tokens.len(), rows))
+    }
 
     /// Runs a 2-token speculative verify batch `[t0, t1]` at `pos0, pos0 + 1`, returning
     /// `Some(([logits0, logits1], [hidden0, hidden1]))` when supported.
