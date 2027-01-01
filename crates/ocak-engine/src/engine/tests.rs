@@ -321,6 +321,32 @@ fn experts_make_room_for_4_gib_of_kv_at_most() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `VkExec` has one KV buffer per layer, so 4 GiB limits a layer and not all of them together.
+#[cfg(feature = "vulkan")]
+#[test]
+fn vulkan_kv_limit_counts_one_layer() {
+    use super::{PAGE_TOKENS, VK_MAX_KV_BYTES};
+    let dir = std::env::temp_dir().join(format!("ocak-kv-limit-{}", std::process::id()));
+    let cfg = long_kv_config(&dir);
+    let train = cfg.n_ctx_train;
+    let g = sized_model(&dir.join("dense.gguf"), 0);
+    let long = vulkan_plan(&g, &cfg, train, 0, 64);
+    assert_eq!(long.max_ctx, train);
+    assert!(long.kv_bytes > VK_MAX_KV_BYTES);
+    // A pool for two contexts (the default of ocakd) takes no more than one when that is over 4 GiB.
+    let pool = vulkan_plan(&g, &cfg, train, 2 * train / PAGE_TOKENS, 64);
+    assert_eq!(pool.n_pages, train / PAGE_TOKENS + 16);
+    // Where one context is less, the second has the rest of the 4 GiB, as before.
+    let two = vulkan_plan(&g, &cfg, 49_152, 2 * 49_152 / PAGE_TOKENS, 64);
+    assert_eq!((two.max_ctx, two.n_pages as u64), (49_152, VK_MAX_KV_BYTES / two.page_bytes));
+    // One layer over 4 GiB still shortens the context.
+    let mut wide = cfg.clone();
+    (wide.n_kv_layers, wide.n_head_kv) = (2, 128);
+    let cut = vulkan_plan(&g, &wide, train, 0, 64);
+    assert!(cut.max_ctx < train && cut.kv_bytes / 2 <= VK_MAX_KV_BYTES, "{}", cut.max_ctx);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn fit_prompt_keeps_head_and_tail() {
     let toks: Vec<u32> = (0..100).collect();

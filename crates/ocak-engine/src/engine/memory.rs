@@ -318,17 +318,25 @@ fn plan_memory_with(
     // A single Vulkan storage buffer cannot be addressed past 4 GiB: a larger KV pool silently reads
     // garbage for the layers beyond that point (found as incoherent output on Qwen3-4B at 32k context).
     if matches!(backend, BackendKind::Vulkan) && !host_budget && page_bytes > 0 {
-        let (pages, ctx) = cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, vk_buffer_page_bytes.unwrap_or(page_bytes), swa_pool_bytes);
+        let (mut pages, mut ctx) =
+            cap_kv_pages_for_vulkan_fixed(n_pages, max_ctx, vk_buffer_page_bytes.unwrap_or(page_bytes), swa_pool_bytes);
+        let mut why = "Vulkan storage buffers are limited to 4 GiB";
+        if q8_kv {
+            // `VkExec` has a buffer for each layer, so one context may take more than 4 GiB in all. The pages beyond one
+            // context stay within 4 GiB: nobody asked for that VRAM.
+            let dims = cfg.kv_layer_dims();
+            let largest = dims.iter().map(|&(n, hd)| crate::fit::kv_page_words(n, hd) as u64 * 4).max();
+            let (one, longest) = cap_kv_pages_for_vulkan_fixed(0, max_ctx, largest.unwrap_or(page_bytes), 0);
+            (pages, ctx) = (pages.max(one), longest);
+            why = "above 4 GiB it holds one context only";
+        }
         if ctx < max_ctx {
             note!(
                 log,
                 "ocak: a {max_ctx}-token context needs a KV buffer over Vulkan's 4 GiB limit; using {ctx}"
             );
         } else if pages < n_pages {
-            note!(
-                log,
-                "ocak: KV pool limited to {pages} pages (Vulkan storage buffers are limited to 4 GiB)"
-            );
+            note!(log, "ocak: KV pool limited to {pages} pages ({why})");
         }
         n_pages = pages;
         max_ctx = ctx;
