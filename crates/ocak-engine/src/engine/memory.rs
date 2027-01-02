@@ -151,10 +151,19 @@ fn plan_memory_with(
         0
     };
     let hip_q8 = hip_kv_mode != 0;
-    let kv_q8 = q8_kv || hip_q8;
+    let cpu_kv_mode = if matches!(backend, BackendKind::CpuAvx2) && generic {
+        let all_hd_32 = cfg.kv_layer_dims().iter().all(|&(_, hd)| hd % 32 == 0);
+        Some(crate::cpu_exec::CpuKvMode::from_env(all_hd_32))
+    } else {
+        None
+    };
+    let cpu_q8 = cpu_kv_mode == Some(crate::cpu_exec::CpuKvMode::Q8);
+    let kv_q8 = q8_kv || hip_q8 || cpu_q8;
     // u32 words of one 32-value K block plus one V block: 18 for Q8, 14 for K8+V4, 10 for Q4.
     let kv_pair_words: u64 = if q8_kv {
         vk_kv_pair_words()
+    } else if cpu_q8 {
+        18
     } else {
         match hip_kv_mode {
             2 | 4 => 14,
@@ -372,8 +381,8 @@ fn plan_memory_with(
     #[cfg(not(feature = "vulkan"))]
     let vk_kv_hadamard = false;
     let kv_hadamard = vk_kv_hadamard || matches!(hip_kv_mode, 4..=6);
-    let kv_format = if matches!(backend, BackendKind::CpuAvx2) && generic {
-        "f32"
+    let kv_format = if let Some(mode) = cpu_kv_mode {
+        mode.as_str()
     } else if kv_gtt {
         match (kv_pair_words, kv_hadamard) {
             (8, true) => "hk4v2-gtt",

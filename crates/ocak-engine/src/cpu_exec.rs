@@ -144,25 +144,67 @@ struct CpuScratch {
     dn_norm: Vec<f32>,
 }
 
+/// Backing precision of the CPU paged KV cache (`OCAK_CPU_KV=q8|f16|f32`, or `OCAK_CPU_KV_F32=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CpuKvMode {
+    Q8,
+    F16,
+    F32,
+}
+
+impl CpuKvMode {
+    pub(crate) fn from_env(head_dim_ok_q8: bool) -> Self {
+        if let Ok(v) = std::env::var("OCAK_CPU_KV") {
+            match v.to_ascii_lowercase().as_str() {
+                "q8" if head_dim_ok_q8 => return Self::Q8,
+                "q8" => {
+                    eprintln!("ocak: OCAK_CPU_KV=q8 requires head_dim % 32 == 0; falling back to f16/f32");
+                }
+                "f16" => return Self::F16,
+                "f32" => return Self::F32,
+                _ => {}
+            }
+        }
+        let force_f32 = std::env::var("OCAK_CPU_KV_F32").is_ok_and(|v| v == "1");
+        if !force_f32 && ops::kv_f16_fast_available() {
+            Self::F16
+        } else {
+            Self::F32
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+        }
+    }
+}
+
 /// Paged KV cache backing store for `CpuExec`: uses IEEE-754 F16 on x86_64 hosts with hardware F16C
-/// (halving KV memory footprint and long-context memory bandwidth) unless `OCAK_CPU_KV_F32=1`.
+/// by default, or symmetric 32-block Q8_0 when `OCAK_CPU_KV=q8` (-43.75% RAM & bandwidth vs F16).
 enum CpuKv {
+    Q8 { q: Vec<i8>, s: Vec<f32> },
     F16(Vec<u16>),
     F32(Vec<f32>),
 }
 
 impl CpuKv {
-    fn new(len: usize) -> Self {
-        let force_f32 = std::env::var("OCAK_CPU_KV_F32").is_ok_and(|v| v == "1");
-        if !force_f32 && ops::kv_f16_fast_available() {
-            Self::F16(vec![0u16; len])
-        } else {
-            Self::F32(vec![0f32; len])
+    fn new(len: usize, mode: CpuKvMode) -> Self {
+        match mode {
+            CpuKvMode::Q8 => Self::Q8 {
+                q: vec![0i8; len],
+                s: vec![0.0f32; len / 32],
+            },
+            CpuKvMode::F16 => Self::F16(vec![0u16; len]),
+            CpuKvMode::F32 => Self::F32(vec![0f32; len]),
         }
     }
 
     fn len(&self) -> usize {
         match self {
+            Self::Q8 { q, .. } => q.len(),
             Self::F16(v) => v.len(),
             Self::F32(v) => v.len(),
         }
@@ -171,6 +213,7 @@ impl CpuKv {
     #[inline]
     fn write(&mut self, k: &[f32], v: &[f32], layer_off: usize, page_table: &[u32], pos: usize, kv_dim: usize) {
         match self {
+            Self::Q8 { q, s } => ops::kv_write_q8(k, v, q, s, layer_off, page_table, pos, kv_dim),
             Self::F16(buf) => ops::kv_write_f16(k, v, buf, layer_off, page_table, pos, kv_dim),
             Self::F32(buf) => ops::kv_write(k, v, buf, layer_off, page_table, pos, kv_dim),
         }
@@ -194,6 +237,22 @@ impl CpuKv {
         sinks: Option<&[f32]>,
     ) {
         match self {
+            Self::Q8 { q: kv_q, s: kv_s } => ops::attention_swa_cap_vis_sinks_q8(
+                q,
+                kv_q,
+                kv_s,
+                layer_off,
+                page_table,
+                out,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                pos,
+                vis_end,
+                sliding_window,
+                softcap,
+                sinks,
+            ),
             Self::F16(buf) => ops::attention_swa_cap_vis_sinks_f16(
                 q,
                 buf,
@@ -617,6 +676,8 @@ impl CpuExec {
             .tensors
             .iter()
             .all(|t| gemm_is_exact(t.ty) || (t.name == "token_embd.weight" && !tied));
+        let all_hd_32 = cfg.kv_layer_dims().iter().all(|&(_, hd)| hd % 32 == 0);
+        let kv_mode = CpuKvMode::from_env(all_hd_32);
         Ok(Self {
             canvas,
             ple_tok,
@@ -625,7 +686,7 @@ impl CpuExec {
             // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
             out_norm: f32t(&g, &cfg.output_norm_name)?.into_iter().map(|v| v * cfg.logit_scale).collect(),
             rope_factors: cfg.rope_factor_table(&g),
-            kv: CpuKv::new(layer_stride * cfg.n_kv_layers),
+            kv: CpuKv::new(layer_stride * cfg.n_kv_layers, kv_mode),
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
@@ -2630,6 +2691,7 @@ impl Executor for CpuExec {
             return Err(EngineError::Backend("KV page export out of range".into()));
         }
         match &self.kv {
+            CpuKv::Q8 { q, s } => ops::q8_to_f32_slice(&q[base..base + n], &s[base / 32..(base + n) / 32], &mut out[..n]),
             CpuKv::F16(buf) => ops::f16_to_f32_slice(&buf[base..base + n], &mut out[..n]),
             CpuKv::F32(buf) => out[..n].copy_from_slice(&buf[base..base + n]),
         }
@@ -2643,6 +2705,7 @@ impl Executor for CpuExec {
             return Err(EngineError::Backend("KV page import out of range".into()));
         }
         match &mut self.kv {
+            CpuKv::Q8 { q, s } => ops::f32_to_q8_slice(&data[..n], &mut q[base..base + n], &mut s[base / 32..(base + n) / 32]),
             CpuKv::F16(buf) => ops::f32_to_f16_slice(&data[..n], &mut buf[base..base + n]),
             CpuKv::F32(buf) => buf[base..base + n].copy_from_slice(&data[..n]),
         }
