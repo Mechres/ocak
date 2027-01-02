@@ -949,7 +949,7 @@ impl NativeEngine {
         if !s.mtp_ok || s.mtp_h.is_empty() {
             return self.forward_one_slot(s);
         }
-        let want_nd = self.verify_cap.min(3);
+        let want_nd = mtp_drafts(3).min(self.verify_cap);
         let probe = s.mtp_step.is_multiple_of(16);
         s.mtp_step += 1;
         // Skip drafting while recent accept-per-draft is too low to pay for the verify batch

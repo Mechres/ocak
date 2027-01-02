@@ -769,7 +769,12 @@ impl NativeEngine {
         let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
         // Outputs and tokens of a copied passage that the head has not seen yet.
         let mut mtp_due: Vec<(Vec<f32>, u32)> = Vec::new();
-        let mtp_copies = use_mtp && self.prompt_lookup && self.mtp.as_ref().is_some_and(|m| m.is_moe());
+        let mtp_copies = use_mtp
+            && self.prompt_lookup
+            && match &self.mtp {
+                Some(m) => m.is_moe(),
+                None => self.exec.copies_beside_self_drafts(),
+            };
         let n_drafts = if self.native_mtp || self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
             let max_d = if self.native_mtp { 4 } else { 3 };
             std::env::var("OCAK_MTP_DRAFTS")
@@ -1031,7 +1036,9 @@ impl NativeEngine {
                         .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
                         .min(self.max_ctx.saturating_sub(tokens.len() + 1));
                     let (d, len) = self.lookup.guess(k);
-                    if len >= MTP_COPY_MATCH && d.len() >= 2 {
+                    // Qwen4's head may be right more often than a copy, in lists and numbered code.
+                    let worth = self.mtp.is_some() || self.lookup_gates[lg].worth(len);
+                    if len >= MTP_COPY_MATCH && d.len() >= 2 && worth {
                         mtp_due.push((hidden_buf.clone(), next_tok));
                         lookup_guess = d.clone();
                         copied = d;
@@ -1362,8 +1369,10 @@ impl NativeEngine {
                             }
                             self.exec.recycle_logits(ls);
                             hidden_buf = hs[acc].clone();
-                            if lookup_now && !drafter_now && !use_draft {
+                            if (lookup_now && !drafter_now && !use_draft) || copy_now {
                                 self.lookup_gates[lg].drafted_step(t_step.elapsed().as_secs_f64(), acc + 1);
+                            } else if mtp_now {
+                                self.lookup_gates[lg].head_step(t_step.elapsed().as_secs_f64(), acc + 1);
                             }
                             continue;
                         }
@@ -1484,6 +1493,8 @@ impl NativeEngine {
                                     forced_tok = Some(v1);
                                     hidden_buf = h0;
                                 }
+                                let n = if v1 == dt { 2 } else { 1 };
+                                self.lookup_gates[lg].head_step(t_step.elapsed().as_secs_f64(), n);
                                 continue;
                             }
                             Ok(None) => {}
@@ -1570,6 +1581,7 @@ impl NativeEngine {
                                     mtp_pos += 1;
                                 }
                                 hidden_buf = h1;
+                                self.lookup_gates[lg].head_step(t_step.elapsed().as_secs_f64(), 2);
                                 continue;
                             } else {
                                 // REJECTED: restore exact post-next_tok recurrent state (zero re-forward!)
@@ -1583,6 +1595,7 @@ impl NativeEngine {
                                 forced_tok = Some(v1);
                                 hidden_buf = h0;
                                 self.exec.recycle_logits(vec![l0, l1]);
+                                self.lookup_gates[lg].head_step(t_step.elapsed().as_secs_f64(), 1);
                                 continue;
                             }
                         }
