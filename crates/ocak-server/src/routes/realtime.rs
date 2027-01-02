@@ -1084,12 +1084,11 @@ fn speak(voice: Option<&Voice>, todo: &std::sync::mpsc::Receiver<Say>, tell: &Te
                 Some(s) => s,
                 none => none.insert(voice.speech.start(sampling())?),
             };
-            let audio = s.live(&step.tokens, &step.hidden, step.end_of_turn)?;
+            s.live(&step.tokens, &step.hidden, step.end_of_turn, |audio, ends| {
+                tell.audio(&unit, &audio, ends)
+            })?;
             if step.end_of_turn {
                 speech = None;
-            }
-            if !audio.is_empty() || step.end_of_turn {
-                tell.audio(&unit, &audio, step.end_of_turn);
             }
         }
         let reason = match step.end_of_turn {

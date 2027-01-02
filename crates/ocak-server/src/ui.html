@@ -2984,7 +2984,7 @@ let speech = null;
 // What a model said with its own voice, by message, for as long as the page is open.
 const sounds = new WeakMap();
 function speakTitle(m) { return sounds.has(m) ? 'Play again' : 'Read aloud (English)'; }
-// `steady`: pieces of up to a second come once a second, so a short first one waits until the next is near.
+// `steady`: pieces of about a second come about once a second, so a short first one waits until the next is near.
 function player(m, btn, steady = false) {
   const s = { m, btn, abort: new AbortController(), ctx: new AudioContext({ sampleRate: 24000 }), fresh: true };
   let odd = new Uint8Array(0), at = 0;

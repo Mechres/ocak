@@ -236,7 +236,7 @@ It needs the files for audio input and for spoken replies (above). OpenBMB's mes
 | client | `session.init` | `payload`: `system_prompt` (default: `Streaming Omni Conversation.`, as in training, and that the model sees the user while pictures come; put your own after the same sentences, or it denies that it can see), `generate_audio` (default true; false: text only, no voice files needed), `voice` (`normal` or `fast`), `tools` and `fc_duplex` (below). |
 | server | `session.created` | `model`, `session_config` with the sample rates. Loading the model comes before it. |
 | client | `input.append` | `input`: `audio` (base64 of 32-bit float samples, 16 kHz, one channel; or a WAV file), `input_id` (comes back in the answers), `video_frames` (what the camera sees: up to 4 PNG or JPEG pictures as base64 or `data:` URLs, one is usual), `force_listen` (true: do not start to speak). Send sound all the time, also silence, best a second at a time. |
-| server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `vision_encode_ms`, `p_speak`, `kv_cache_length`. |
+| server | `response.output.delta` | What the model did in a second. `kind` `listen`; `text` with `text`; or `audio` with `audio` (base64 of 32-bit float samples, 24 kHz; can come more than once in a second). `end_of_turn` is true with the last sound of what it had to say (with the last text without a voice). `metrics`: `wall_clock_ms`, `audio_encode_ms`, `vision_encode_ms`, `p_speak`, `kv_cache_length`. |
 | client | `session.close` | |
 | server | `error` | `error`: `code`, `message`, `type`. The conversation is over. |
 | server | `session.closed` | `reason`. |
@@ -289,8 +289,9 @@ For all clients:
 - **Camera**: needs `MiniCPM-o-5_5-vision-F16.gguf`. `?mode=omni` loads it at the start, without `mode` it is loaded with the first picture,
   and `?mode=audio` takes no pictures. A picture is seen at about 448x448 pixels, too few for small text. Of several `input.append` in a
   second only the last pictures count, and they are left out while more than two seconds of sound are waiting.
-- **Playing the sound**: pieces of up to a second come once a second, and the first one of an answer can be much shorter. Start it so that it
-  ends about 1.2 s after it came; otherwise there is a gap after it.
+- **Playing the sound**: pieces of about a second come about once a second, sometimes two close together and several at the end of an
+  answer, and the first one of an answer can be much shorter. Start it so that it ends about 1.2 s after it came; otherwise there is a gap
+  after it.
 - **Model**: `?model=NAME`; an unknown name or none takes the loaded MiniCPM-o, else the first one in the models folders.
 - **API key**: the usual headers, or from a browser the subprotocols `["map.realtime", "map-api-key.KEY"]`. As for all routes, a web page
   that `ocakd` does not serve itself can only connect when `--host` is not a loopback address; set an API key then.
