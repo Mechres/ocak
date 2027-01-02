@@ -180,7 +180,8 @@ cosine 0.9998 / 0.9998 / 0.9719 / 0.9997 over the 25/50/75/100% prefixes, top-1 
 four. The experimental Windows HIP path loads on `gfx1012` too (`ocak hw` reports the ROCm DLLs
 without any `OCAK_HIP_DIR` setup): Qwen3-1.7B decodes at ~39 tok/s, and greedy text matches the
 CPU backend up to near-ties — but `ocak kv-probe --backend hip` intermittently returns NaN
-logits on this card (reproduced twice, a different prefix each time). That is issue #172, still open: use Vulkan on RDNA 1.
+logits on this card (reproduced twice, a different prefix each time). That is issue #172; versions after
+v0.23.0 avoid the kernels behind it on RDNA 1.
 
 ## Windows 11 (community)
 

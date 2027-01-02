@@ -462,7 +462,8 @@ Defaults are tuned on an RX 6700 XT; these exist mainly for experiments
 
 ### HIP backend
 
-HIP is experimental. On RDNA1 cards (RX 5500 to 5700) it can give wrong replies or none at all (issue #172): use Vulkan there.
+HIP is experimental. Up to v0.23.0 it can give wrong replies or none at all on RDNA1 cards (RX 5500 to 5700, issue #172): use Vulkan there, or set
+`OCAK_HIP_SMALL_BATCH=4096`, which later versions do by themselves. MoE models still use the suspect kind of kernel for their experts.
 More switches for Qwen4 on HIP are listed in [QWEN4-HIP.md](QWEN4-HIP.md#settings).
 
 | Variable | Meaning |
@@ -470,7 +471,7 @@ More switches for Qwen4 on HIP are listed in [QWEN4-HIP.md](QWEN4-HIP.md#setting
 | `OCAK_HIP_Q8_KV=1` | Quantized KV cache on HIP (8-bit; ~1.8× the context of its FP16 default) for dense / hybrid models whose head size is a multiple of 32. `OCAK_KV_QUANT=k8v4`, `hk8v4`, `q4`, `hq4`, or `hk4v2` on HIP also selects the quantized cache in that layout (about 2.3× / 3.2× / 4.0× the FP16 context; `hq4`, `hk8v4`, and `hk4v2` apply full-head Walsh-Hadamard rotation); `OCAK_KV_QUANT=q8` is the same as `OCAK_HIP_Q8_KV=1`. |
 | `OCAK_HIP_FAST_MATH=1` | Compile the matmul kernels with `-ffast-math` (a few % faster; disables MTP, which would no longer be lossless). |
 | `OCAK_HIP_CACHE_DISABLE=1` | Bypass the compiled-kernel cache in `$XDG_CACHE_HOME/ocak/hip`. |
-| `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
+| `OCAK_HIP_SMALL_BATCH=N` | Prefill chunks of 9..N tokens run their matmuls as groups of 8-row matvecs instead of a 128-token tile (default 31, on RDNA1 all of them; `0` disables). 11-token prompts prefill 2.2x faster, 15-token ones on a 27B IQ model 3.1x. |
 | `HIP_AUDIT=1` | HIP: print a telemetry summary at exit (kernel launches per kernel, H2D/D2H traffic, stream syncs and their wait time, compiled modules, unique dispatch fallbacks, and the tensor-placement inventory of the model). Off by default; unlike `OCAK_HIP_PROFILE` it does not synchronize after launches. |
 | `OCAK_QWEN4_HIP_EXPERTS=0` | Qwen4 on HIP: keep every routed-expert layer on the CPU mmap instead of placing them in VRAM / pinned GTT. |
 | `OCAK_QWEN4_RES_DEV=0` | Qwen4 on HIP: disable the VRAM-resident residual pipeline (default on) and run the host-residual path instead (A/B measurements, or debugging). The device path keeps the 4-stream residual, hyper-connections, GDN state and the attention KV cache in VRAM, with one host sync per layer. |

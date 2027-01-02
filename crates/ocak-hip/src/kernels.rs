@@ -2928,20 +2928,20 @@ fn qmm_float_tiled_enabled() -> bool {
 }
 
 /// Largest batch (above the 8-row matvec limit) that `qmm_with_split` runs as groups of matvecs.
-/// `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
-pub(crate) fn small_batch_max() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("OCAK_HIP_SMALL_BATCH")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(31)
-    })
+/// RDNA1 never uses the tiled matmuls: on an RX 5500 XT they now and then give wrong or NaN rows, the matvecs do not
+/// (issue #172, 115 clean runs). `OCAK_HIP_SMALL_BATCH` overrides it (0 disables).
+pub(crate) fn small_batch_max(gfx_arch: &str) -> u32 {
+    std::env::var("OCAK_HIP_SMALL_BATCH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if gfx_arch.starts_with("gfx101") { u32::MAX } else { 31 })
 }
 
 /// Compiled matvec/matmul/quant/norm kernel bundle for `HipContext`.
 pub struct HipKernels {
     _module: Arc<HipModule>,
+    /// See `small_batch_max`.
+    small_batch: u32,
     rms_norm_f32: HipFunction,
     quant_q8: HipFunction,
     hc_lo: HipFunction,
@@ -3200,6 +3200,7 @@ impl HipKernels {
             qmm_q2_0: module.function("qmm_q2_0")?,
             qmm_q4_k_g256: module.function("qmm_q4_k_g256")?,
             sum_splits_f32: module.function("sum_splits_f32")?,
+            small_batch: small_batch_max(&ctx.info.gfx_arch),
             _module: module,
         })
     }
@@ -3737,7 +3738,7 @@ impl HipKernels {
         if batch <= 8 {
             return self.qmv(ty, stream, w, x_f32, xq, xsc, y, k, m, batch);
         }
-        if batch <= small_batch_max() {
+        if batch <= self.small_batch {
             // Short prompts: the 128-token qmm tile is mostly empty, so run the matvec kernel on groups of
             // 8 rows instead (each group re-reads the weights, still far cheaper than a padded tile).
             let (ku, mu) = (k as usize, m as usize);

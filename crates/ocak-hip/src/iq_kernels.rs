@@ -1032,6 +1032,8 @@ void iq_sum_splits_f32(
 
 pub struct HipIqKernels {
     _module: Arc<HipModule>,
+    /// See `kernels::small_batch_max`.
+    small_batch: u32,
     qmv1_iq1_s: HipFunction,
     qmv1_iq1_m: HipFunction,
     qmv1_iq2_xxs: HipFunction,
@@ -1133,6 +1135,7 @@ impl HipIqKernels {
             qmm_iq4_nl: get("qmm_iq4_nl")?,
             qmm_iq4_xs: get("qmm_iq4_xs")?,
             sum_splits_f32: get("iq_sum_splits_f32")?,
+            small_batch: crate::kernels::small_batch_max(&ctx.info.gfx_arch),
             _module: module,
         })
     }
@@ -1263,7 +1266,7 @@ impl HipIqKernels {
         if batch <= 8 {
             return self.qmv(ty, stream, w, xq, xsc, y, tbl, k, m, batch);
         }
-        if batch <= crate::kernels::small_batch_max() {
+        if batch <= self.small_batch {
             // See `HipKernels::qmm_with_split`: matvec groups beat a mostly-empty 128-token qmm tile.
             let (ku, mu) = (k as usize, m as usize);
             let mut done = 0u32;
