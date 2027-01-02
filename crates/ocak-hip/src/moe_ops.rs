@@ -404,7 +404,7 @@ void moe_cache_resolve(
     u32 n_slots
 ) {
     __shared__ u32 red[128];
-    __shared__ u32 pending[32];
+    __shared__ u32 pending[128];
     u32 tid = threadIdx.x;
     u32 clk = state[0] + 1u;
     u32 tbl = 1u;
@@ -6383,7 +6383,7 @@ impl HipMoeOps {
         n_expert: u32,
         n_slots: u32,
     ) -> Result<(), HipError> {
-        if n_used > 32 || n_slots < n_used || n_slots > 128 {
+        if n_used > 128 || n_slots < n_used || n_slots > 128 {
             return Err(HipError::InvalidArg(format!("moe_cache_resolve n_used={n_used} n_slots={n_slots}")));
         }
         let (mut ip, mut sp, mut op, mut mp) = (
@@ -7371,7 +7371,7 @@ impl HipMoeOps {
             &mut ws as *mut _ as *mut c_void,
             &mut v4 as *mut _ as *mut c_void,
         ];
-        let (block_x, grid_y) = if n_tokens <= 4 {
+        let (block_x, grid_y) = if n_tokens <= 5 {
             let max_blocks = stride.saturating_sub(1).max(1);
             (32u32, max_blocks.div_ceil(32).clamp(1, 256))
         } else {

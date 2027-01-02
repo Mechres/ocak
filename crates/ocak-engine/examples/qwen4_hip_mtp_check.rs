@@ -32,7 +32,7 @@ fn main() {
     // verify + rollback
     let mut ex = Qwen4HipExec::new(Arc::clone(&g), 2048).unwrap();
     assert!(ex.native_mtp());
-    ex.reserve_verify_state(3);
+    let verify_cap = ex.reserve_verify_state(4);
     let prompt: Vec<u32> = vec![
         760, 6511, 314, 9338, 369, 11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561, 6511, 314,
     ];
@@ -79,6 +79,28 @@ fn main() {
     let d0 = maxdiff(ex.logits(), &seq_alt0);
     eprintln!("rollback to 0 maxdiff {d0:.4}");
     assert!(d0 < 0.5);
+    if verify_cap >= 4 {
+        // 4 drafts: five verify rows against five sequential decode steps.
+        let chunk5: [u32; 5] = [9564, 13, 561, 6511, 314];
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        let mut seq5 = Vec::new();
+        for (i, &t) in chunk5.iter().enumerate() {
+            ex.forward(t, n + i, &pt, out).unwrap();
+            seq5.push(ex.logits().to_vec());
+        }
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompt, 0, &pt, out).unwrap();
+        let (ls5, hs5) = ex.forward_verify_logits(&chunk5, n, &pt).unwrap().expect("verify 5");
+        for i in 0..5 {
+            let d = maxdiff(&ls5[i], &seq5[i]);
+            eprintln!("verify5 row {i}: maxdiff {d:.4} argmax {} vs {}", argmax(&ls5[i]), argmax(&seq5[i]));
+            assert_eq!(argmax(&ls5[i]), argmax(&seq5[i]));
+            assert_eq!(hs5[i].len(), 4 * 2048);
+        }
+        ex.restore_recurrent_to(3).unwrap();
+        ex.forward(alt, n + 4, &pt, out).unwrap();
+    }
 
     // MTP acceptance
     ex.reset_recurrent().unwrap();
