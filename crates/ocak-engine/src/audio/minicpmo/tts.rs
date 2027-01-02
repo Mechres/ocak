@@ -115,14 +115,6 @@ pub struct Tts {
     cores: Option<rayon::ThreadPool>,
 }
 
-/// Cores of the computer, where Linux lists them.
-fn cores() -> Option<usize> {
-    let threads = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
-    let core = |e: std::fs::DirEntry| std::fs::read_to_string(e.path().join("topology/thread_siblings_list")).ok();
-    let cores: std::collections::HashSet<String> = threads.filter_map(|e| core(e.ok()?)).collect();
-    (!cores.is_empty()).then_some(cores.len())
-}
-
 /// A matrix from `inp` to `out` values of a type that can be computed with.
 fn matrix(g: &GgufFile, name: &str, inp: usize, out: usize) -> Result<TensorInfo, EngineError> {
     let t = g.tensor(name).ok_or_else(|| bad(format!("missing {name}")))?;
@@ -214,7 +206,7 @@ impl Tts {
             head: matrix(&g, "head_code.0.weight", d, CODES as usize + 1)?,
             p1: projector(1, from)?,
             p2: projector(2, d)?,
-            cores: cores()
+            cores: ocak_sysfs::physical_cores()
                 .filter(|n| *n < rayon::current_num_threads())
                 .and_then(|n| rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()),
             cfg,
