@@ -29,13 +29,17 @@ pub const RBA_MAX_PAGES: usize = 2048;
 /// Maximum unique misses per `rba_resolve.comp` dispatch (`MAX_MISSES = 1280` in shared memory).
 pub const RBA_MAX_MISSES: usize = 1280;
 
+/// Largest card (total VRAM) that gets the bank by default: 8 GiB, with room for how drivers count. With more VRAM the expert
+/// cache is large enough, and the bank only makes long prompts slower (RX 6700 XT 12 GB, 69K tokens: 1300 -> 1010 tok/s).
+pub const RBA_AUTO_MAX_VRAM: u64 = 17 << 29;
+
 /// Sentinel stored in `pt_vram[page]` for pages not currently resident in `kv_bank`.
 pub const RBA_UNMAPPED: u32 = u32::MAX;
 
 /// Activation mode controlled by `OCAK_RBA_KV=auto|1|0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RbaMode {
-    /// Activate automatically on discrete GPUs once context exceeds the bank window (`cap > pages * 16`).
+    /// Activate on discrete GPUs up to `RBA_AUTO_MAX_VRAM` once context exceeds the bank window (`cap > pages * 16`).
     Auto,
     /// Force active at any context size (useful for parity checks and forced-eviction testing).
     Force,
@@ -54,10 +58,12 @@ pub struct RbaConfig {
     pub pages: usize,
     pub prefill_slice: usize,
     pub prof: bool,
+    /// Total VRAM of the card in bytes.
+    pub vram: u64,
 }
 
 impl RbaConfig {
-    pub fn from_env() -> Self {
+    pub fn from_env(vram: u64) -> Self {
         let mode = match std::env::var("OCAK_RBA_KV").ok().as_deref().map(str::trim) {
             Some("0" | "off" | "OFF" | "false" | "FALSE") => RbaMode::Off,
             Some("1" | "on" | "ON" | "true" | "TRUE") => RbaMode::Force,
@@ -79,6 +85,7 @@ impl RbaConfig {
             pages,
             prefill_slice,
             prof,
+            vram,
         }
     }
 
@@ -89,7 +96,7 @@ impl RbaConfig {
         match self.mode {
             RbaMode::Off => false,
             RbaMode::Force => true,
-            RbaMode::Auto => !is_apu && cap > self.pages * 16,
+            RbaMode::Auto => !is_apu && self.vram <= RBA_AUTO_MAX_VRAM && cap > self.pages * 16,
         }
     }
 
@@ -348,12 +355,15 @@ mod tests {
             pages: RBA_DEFAULT_PAGES,
             prefill_slice: RBA_DEFAULT_PREFILL_SLICE,
             prof: false,
+            vram: 8 << 30,
         };
         // Short context (<= 17,408 tokens): inactive even on discrete GPU.
         assert!(!cfg.active_for(16_384, false));
         // Long context on discrete GPU: active.
         assert!(cfg.active_for(32_768, false));
         assert!(cfg.active_for(262_144, false));
+        // Larger cards: off unless asked for.
+        assert!(!RbaConfig { vram: 12 << 30, ..cfg }.active_for(262_144, false));
         // UMA APU: Phase 1 Auto stays off (no GTT->VRAM bandwidth benefit).
         assert!(!cfg.active_for(262_144, true));
         // Default 1088 pages covers both decode (bt=1) and MTP verify (bt=2) for top=512.
@@ -364,6 +374,7 @@ mod tests {
             pages: 600,
             prefill_slice: RBA_DEFAULT_PREFILL_SLICE,
             prof: true,
+            vram: 12 << 30,
         };
         assert!(small.active_for(4096, true));
         assert_eq!(small.max_batch_for(512), 1);

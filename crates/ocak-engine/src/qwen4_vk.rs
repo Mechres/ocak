@@ -1394,7 +1394,7 @@ impl Qwen4VkExec {
         };
         let n_pages = cap.div_ceil(16) + 1;
         let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
-        let rba_cfg = crate::rba_kv::RbaConfig::from_env();
+        let rba_cfg = crate::rba_kv::RbaConfig::from_env(ctx.vram_bytes());
         let pooled_f16 = crate::qwen4_exec::qwen4_pooled_f16();
         let rba_active = idx_dim > 0 && rba_cfg.active_for(cap, is_apu);
         let raw_ring_toks = (pb_pad + 64).next_multiple_of(idx_kpool.max(64));
