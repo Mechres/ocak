@@ -482,15 +482,12 @@ pub fn needs_portable_prelude(gfx_arch: &str) -> bool {
 /// The body of `lds_barrier` in the prelude, as the rewrites below look for it.
 const LDS_BARRIER_ASM: &str = "asm volatile(\"s_waitcnt lgkmcnt(0)\\n\\ts_barrier\" ::: \"memory\");";
 
-/// The source to compile for `gfx_arch`. RDNA2 gets it unchanged.
+/// The source to compile for `gfx_arch`. RDNA1 and RDNA2 get it unchanged. An RX 5500 XT (gfx1012) now and then computes NaN or
+/// wrong values in the tiled prompt matmuls (issue #172, cause unknown). `__syncthreads` as `lds_barrier` made that worse there:
+/// 25% bad runs instead of 7%, and 512-token prompts always failed.
 pub fn source_for_arch<'a>(src: &'a str, gfx_arch: &str) -> std::borrow::Cow<'a, str> {
     if needs_portable_prelude(gfx_arch) {
         portable_for_rdna3(src).into()
-    } else if gfx_arch.starts_with("gfx101") {
-        // RDNA1: an RX 5500 XT (gfx1012) now and then computes NaN in the Q4_K prompt kernel (issue #172). The
-        // hand-written barrier is invisible to the compiler and lets global loads stay open across it, so these
-        // cards get the compiler's own barrier, which waits for them.
-        src.replace(LDS_BARRIER_ASM, "__syncthreads();").into()
     } else {
         src.into()
     }
@@ -543,11 +540,9 @@ mod tests {
     }
 
     #[test]
-    fn rdna1_gets_the_compiler_barrier_and_rdna2_the_same_source() {
+    fn rdna1_and_rdna2_get_the_same_source() {
         let src = super::HIP_PRELUDE;
-        let rdna1 = super::source_for_arch(src, "gfx1012");
-        assert!(!rdna1.contains("s_waitcnt"), "hand-written barrier left in");
-        assert!(rdna1.contains("__builtin_amdgcn_sdot4"), "RDNA1 has no mixed-sign dot");
+        assert_eq!(super::source_for_arch(src, "gfx1012"), src);
         assert_eq!(super::source_for_arch(src, "gfx1031"), src);
         assert!(super::source_for_arch(src, "gfx1200").contains("__builtin_amdgcn_sudot4"));
     }
