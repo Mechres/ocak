@@ -316,6 +316,10 @@ pub struct NativeEngine {
     native_mtp: bool,
     /// Small same-vocabulary model that proposes tokens for batched verification (`OCAK_DRAFT_MODEL`).
     draft: Option<Box<NativeEngine>>,
+    /// Exact-token stateful KV/recurrent session when this engine serves as a speculative drafter.
+    draft_session: Option<drafts::DraftSession>,
+    /// Optional dedicated CPU thread pool (`OCAK_DRAFT_CPU_THREADS`) when this draft runs on CPU.
+    draft_cpu_pool: Option<rayon::ThreadPool>,
     /// DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` sibling or `OCAK_DFLASH_MODEL`).
     #[cfg(feature = "vulkan")]
     dflash: Option<crate::dflash::DFlashDrafter>,
@@ -439,10 +443,7 @@ impl NativeEngine {
             DraftChoice::Off => false,
             DraftChoice::Model { .. } => true,
         };
-        if wants_draft && cfg.is_hybrid {
-            eprintln!("ocak: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
-        }
-        let draft = if wants_draft && !cfg.is_hybrid {
+        let draft = if wants_draft {
             load_draft_model(&draft_choice, &tokenizer, &opts)
         } else {
             None
@@ -860,6 +861,8 @@ impl NativeEngine {
             #[cfg(feature = "vulkan")]
             slot_gate: Default::default(),
             draft,
+            draft_session: None,
+            draft_cpu_pool: None,
             #[cfg(feature = "vulkan")]
             dflash,
             draft_cap,
