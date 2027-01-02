@@ -518,6 +518,8 @@ pub struct VkExec {
     kv_gtt: bool,
     /// SWA ring pool (sliding-window layers use `swa.pt` instead of `pt_buf`).
     swa: Option<VkSwa>,
+    /// While set, a batched forward ends after the keys of the layer before this one (`PrefillRows`).
+    prefill_stop: Option<usize>,
     pt_buf: Buffer,
     /// Contents last uploaded to pt_buf: the page table changes once per 16-token page, so the
     /// per-step synchronous upload (a submit + fence wait) is skipped when it is unchanged.
@@ -653,6 +655,7 @@ impl Executor for VkExec {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(self.prefill_chunk)
             .clamp(1, self.prefill_max);
+        let needed = self.prefill_rows_needed();
         let mut offset = 0usize;
         while offset < tokens.len() {
             let rows = self.pacer.rows(chunk_max, pos0 + offset);
@@ -662,7 +665,10 @@ impl Executor for VkExec {
                 logits: is_last_chunk && out.logits,
                 hidden: is_last_chunk && out.hidden,
             };
-            self.forward_batch_chunk(chunk, pos0 + offset, chunk_out, None)?;
+            self.prefill_stop = needed.as_ref().and_then(|n| n.stop(tokens.len() - offset - chunk.len()));
+            let r = self.forward_batch_chunk(chunk, pos0 + offset, chunk_out, None);
+            self.prefill_stop = None;
+            r?;
             offset += chunk.len();
         }
         Ok(())
@@ -2189,6 +2195,22 @@ impl VkExec {
         Ok(all.chunks_exact(c.n_vocab).map(|ch| ch.to_vec()).collect())
     }
 
+    /// What the last layers of this model have to compute of a prompt, when that is less than all of it.
+    fn prefill_rows_needed(&self) -> Option<crate::swa_pool::PrefillRows> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Rows that are read elsewhere, or a layer range that is not the whole model: every layer runs.
+        let whole = self.span.start == 0 && self.span.end == self.layers.len();
+        let plain = self.tap_buf.is_none() && self.image_batch.is_none() && self.slot_rows.is_empty() && !self.denoising;
+        if !whole
+            || !plain
+            || self.cfg.spec().batched_decode
+            || *OFF.get_or_init(|| std::env::var("OCAK_PREFILL_CONE").is_ok_and(|v| v == "0"))
+        {
+            return None;
+        }
+        crate::swa_pool::PrefillRows::new(&self.swa.as_ref()?.plan, &self.cfg.layer_kinds)
+    }
+
     /// Runs the layers `l0..end` of a batch in submits that stay short, up to the last ones that fit in one, which the
     /// caller records with what follows them; returns the first of those.
     fn submit_layers(&mut self, chunk: &[u32], pos0: usize, mut l0: usize, end: usize) -> Result<usize, EngineError> {
@@ -2239,9 +2261,9 @@ impl VkExec {
     ) -> Result<(), EngineError> {
         let c = &self.cfg;
         let ne = c.n_embd as u32;
-        let n_layer = self.span.end;
+        let hands_over = self.span.end < self.layers.len();
+        let n_layer = self.prefill_stop.unwrap_or(self.span.end);
         let mut l0 = self.span.start;
-        let hands_over = n_layer < self.layers.len();
         // OCAK_VK_TRACE_LAYERS=1: one submit per layer, printing the residual stream's statistics of the last token.
         if std::env::var_os("OCAK_VK_TRACE_LAYERS").is_some() {
             let last = chunk.len() - 1;

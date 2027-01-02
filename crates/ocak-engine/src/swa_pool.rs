@@ -242,9 +242,96 @@ pub fn ring_holds_window(plan: &SwaPlan, end: usize, k: usize) -> bool {
     last_written < plan.ring_pages || first_needed + plan.ring_pages > last_written
 }
 
+/// How many of a prompt's last positions each sliding-window layer above the last global one has to compute: the keys its
+/// ring still holds at the end, and the keys the layer above reads for those. Batches before all of them can end early
+/// (arXiv 2612.50232, here by whole batches).
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrefillRows {
+    /// The layer after the last global one.
+    first: usize,
+    /// For it and each layer above, the positions from the prompt's end.
+    keys: Vec<usize>,
+}
+
+/// The attention shaders take up to 256 rows and 32 keys at a time, and multiply the values of keys that a row must not see
+/// by 0: those keys have to be written too, since memory nobody wrote may hold a NaN.
+const SHADER_GROUPS: usize = 256 + 32;
+
+impl PrefillRows {
+    /// `None` when the last layer is global (every key of it is kept) or a layer is not plain attention.
+    pub fn new(plan: &SwaPlan, kinds: &[LayerKind]) -> Option<Self> {
+        let window = |k: &LayerKind| match *k {
+            LayerKind::FullAttn {
+                writes_kv: true,
+                sliding_window,
+                ..
+            } => Some(sliding_window),
+            _ => None,
+        };
+        let windows = kinds.iter().map(window).collect::<Option<Vec<usize>>>()?;
+        let first = windows.iter().rposition(|&w| w == 0)? + 1;
+        let mut rows = 1;
+        let mut keys = Vec::new();
+        for w in windows[first..].iter().rev() {
+            rows = (plan.ring_pages * PAGE_TOKENS).max(rows + w - 1 + SHADER_GROUPS);
+            keys.insert(0, rows);
+        }
+        (!keys.is_empty()).then_some(Self { first, keys })
+    }
+
+    /// Where a batch that ends `after` positions before the prompt's end can stop: the number of layers that run, the last
+    /// of them for its keys only. `None`: all of them.
+    pub fn stop(&self, after: usize) -> Option<usize> {
+        let needed = self.keys.iter().take_while(|&&k| after < k).count();
+        (needed < self.keys.len()).then_some(self.first + needed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn kinds(windows: &[usize]) -> Vec<LayerKind> {
+        let layer = |(i, &w): (usize, &usize)| LayerKind::FullAttn {
+            n_head_kv: 1,
+            head_dim: 32,
+            n_head: 1,
+            n_rot: 32,
+            writes_kv: true,
+            gated_q: false,
+            qk_norm: false,
+            kv_layer_idx: i,
+            sliding_window: w,
+            rope_base: 1e4,
+            use_rope_factors: false,
+            head_gate: false,
+            attn_gate: false,
+        };
+        windows.iter().enumerate().map(layer).collect()
+    }
+
+    #[test]
+    fn batches_before_what_the_end_of_the_prompt_reads_stop_early() {
+        let p = plan();
+        let (w, ring) = (p.window, p.ring_pages * PAGE_TOKENS);
+        let rows = PrefillRows::new(&p, &kinds(&[w, 0, w, 0, w, w, w])).unwrap();
+        let before = w - 1 + SHADER_GROUPS;
+        let keys = [ring + 2 * before, ring + before, ring];
+        assert_eq!((rows.first, &rows.keys[..]), (4, &keys[..]));
+        // A layer runs for every key a resume can still read from its ring, or the layer above reads for one.
+        for after in 0..keys[0] + 100 {
+            let n = rows.stop(after).unwrap_or(7);
+            for (i, &k) in keys.iter().enumerate() {
+                assert_eq!(after < k, n > 4 + i, "layer {} at {after}", 4 + i);
+            }
+        }
+        assert_eq!((rows.stop(0), rows.stop(ring), rows.stop(1 << 20)), (None, Some(6), Some(4)));
+        // Nothing to save when the last layer keeps all its keys.
+        assert_eq!(PrefillRows::new(&p, &kinds(&[w, w, 0])), None);
+        let mut conv = kinds(&[w, 0, w]);
+        conv[0] = LayerKind::ShortConv { l_cache: 3 };
+        assert_eq!(PrefillRows::new(&p, &conv), None);
+    }
 
     fn plan() -> SwaPlan {
         SwaPlan {

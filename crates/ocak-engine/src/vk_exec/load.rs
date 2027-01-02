@@ -1560,6 +1560,7 @@ impl VkExec {
             kv_cap_pages,
             kv_max_pages: n_pages,
             kv_gtt,
+            prefill_stop: None,
             swa: match swa_plan {
                 Some(plan) => Some(VkSwa {
                     plan,
