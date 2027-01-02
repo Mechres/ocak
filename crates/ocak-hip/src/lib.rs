@@ -1225,12 +1225,12 @@ mod tests {
         for (k, m) in [(256usize, 8192usize), (512, 2048), (2048, 512), (4096, 2048)] {
             let w = rand_weights(GgmlType::Q6K, k, m, &mut rng);
             let bw = ctx.buffer_from_slice(&w).unwrap();
-            let x: Vec<f32> = (0..4 * k).map(|_| rng.f()).collect();
+            let x: Vec<f32> = (0..5 * k).map(|_| rng.f()).collect();
             let bx = ctx.buffer_from_slice(&x).unwrap();
-            let bxq = ctx.alloc_buffer(4 * k).unwrap();
-            let bxsc = ctx.alloc_buffer(4 * (k / 32) * 16).unwrap();
-            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (4 * k / 32) as u32).unwrap();
-            for batch in 2usize..=4 {
+            let bxq = ctx.alloc_buffer(5 * k).unwrap();
+            let bxsc = ctx.alloc_buffer(5 * (k / 32) * 16).unwrap();
+            kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (5 * k / 32) as u32).unwrap();
+            for batch in 2usize..=5 {
                 let yb = ctx.alloc_buffer(batch * m * 4).unwrap();
                 kernels
                     .qmv(HipWType::Q6K, &stream, &bw, &bx, &bxq, &bxsc, &yb, k as u32, m as u32, batch as u32)
@@ -1277,12 +1277,12 @@ mod tests {
             for (k, m) in [(512usize, 2048usize), (2048, 512)] {
                 let w = rand_weights(gty, k, m, &mut rng);
                 let bw = ctx.buffer_from_slice(&w).unwrap();
-                let x: Vec<f32> = (0..4 * k).map(|_| rng.f()).collect();
+                let x: Vec<f32> = (0..5 * k).map(|_| rng.f()).collect();
                 let bx = ctx.buffer_from_slice(&x).unwrap();
-                let bxq = ctx.alloc_buffer(4 * k).unwrap();
-                let bxsc = ctx.alloc_buffer(4 * (k / 32) * 16).unwrap();
-                kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (4 * k / 32) as u32).unwrap();
-                for batch in 2usize..=4 {
+                let bxq = ctx.alloc_buffer(5 * k).unwrap();
+                let bxsc = ctx.alloc_buffer(5 * (k / 32) * 16).unwrap();
+                kernels.quant_q8(&stream, &bx, &bxq, &bxsc, (5 * k / 32) as u32).unwrap();
+                for batch in 2usize..=5 {
                     let yb = ctx.alloc_buffer(batch * m * 4).unwrap();
                     kernels
                         .qmv(hty, &stream, &bw, &bx, &bxq, &bxsc, &yb, k as u32, m as u32, batch as u32)

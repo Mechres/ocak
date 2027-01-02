@@ -623,7 +623,7 @@ fn qmv_subwarp_enabled() -> bool {
     *V.get_or_init(|| !std::env::var("OCAK_QWEN4_QMV_SW").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false")))
 }
 
-/// True when the 2..4-token verify chunk runs as one batched device graph (`OCAK_QWEN4_VERIFY_BATCH=0`
+/// True when the 2..5-token verify chunk runs as one batched device graph (`OCAK_QWEN4_VERIFY_BATCH=0`
 /// falls back to the per-token sequential verify graph).
 fn verify_batch_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1308,13 +1308,13 @@ pub struct Qwen4HipExec {
     argmax_pv: HipBuffer,
     argmax_pi: HipBuffer,
     argmax_out: HipBuffer,
-    /// Verify input/output staging for the batched verify-argmax graph (up to 4 tokens).
+    /// Verify input/output staging for the batched verify-argmax graph (up to 5 tokens).
     verify_res: HipBuffer,
     verify_ple: HipBuffer,
     verify_pos: HipBuffer,
     verify_hidden: HipBuffer,
     verify_argmax: HipBuffer,
-    /// Full logits rows for the cached verify graph (`n * n_vocab` f32, up to 4 tokens).
+    /// Full logits rows for the cached verify graph (`n * n_vocab` f32, up to 5 tokens).
     verify_logits: HipBuffer,
     verify_graph: Option<(usize, HipGraphExec)>,
     last_argmax: u32,
@@ -2317,12 +2317,12 @@ impl Qwen4HipExec {
         let argmax_pv = mk_f32(256)?;
         let argmax_pi = ctx.alloc_buffer(256 * 4).map_err(map_e)?;
         let argmax_out = ctx.alloc_buffer(4).map_err(map_e)?;
-        let verify_res = mk_f32(4 * hc * n_embd)?;
-        let verify_ple = mk_f32(4 * n_embd)?;
-        let verify_pos = ctx.alloc_buffer(4 * 3 * 4).map_err(map_e)?;
-        let verify_hidden = mk_f32(4 * hc * n_embd)?;
-        let verify_argmax = ctx.alloc_buffer(4 * 4).map_err(map_e)?;
-        let verify_logits = mk_f32(4 * n_vocab)?;
+        let verify_res = mk_f32(5 * hc * n_embd)?;
+        let verify_ple = mk_f32(5 * n_embd)?;
+        let verify_pos = ctx.alloc_buffer(5 * 3 * 4).map_err(map_e)?;
+        let verify_hidden = mk_f32(5 * hc * n_embd)?;
+        let verify_argmax = ctx.alloc_buffer(5 * 4).map_err(map_e)?;
+        let verify_logits = mk_f32(5 * n_vocab)?;
         let pos_meta = ctx.alloc_buffer(3 * 4).map_err(map_e)?;
 
         // Routed experts, three tiers: VRAM (`hipMalloc`) first, then pinned host-mapped GTT
@@ -2354,14 +2354,21 @@ impl Qwen4HipExec {
         // Default cache: keep ~35 expert slots per GTT layer (the old sweep saturated there), so a model
         // with large experts and many GTT layers (UD-IQ4_XS) gets more cache while a smaller one stays near
         // 640 MiB. GTT layer count depends on the cache budget, so iterate the fixed point a few times.
+        let want_four_drafts = std::env::var("OCAK_MTP_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n >= 4);
         let cache_budget = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB").unwrap_or_else(|| {
             if total_vram < (10 << 30) || experts_total.saturating_add(1024 << 20) <= free_vram {
                 return 0;
             }
             let avg_layer = (experts_total / layers.len().max(1)) as u64;
             let avg_expert = (avg_layer / n_expert.max(1) as u64).max(1);
-            let target_slots = 35u64;
-            let max_cache = (1536usize << 20).saturating_sub(mtp_reserve).max(640 << 20);
+            // The 4-draft verify batch needs >= 40 slots/layer for the batched cache overlap path.
+            let target_slots = if want_four_drafts { 44u64 } else { 35u64 };
+            let max_cache = ((if want_four_drafts { 2048usize } else { 1536usize }) << 20)
+                .saturating_sub(mtp_reserve)
+                .max(640 << 20);
             let mut cache = (640usize << 20).min(max_cache);
             for _ in 0..4 {
                 let vb = free_vram.saturating_sub(reserve).saturating_sub(cache).saturating_sub(mtp_reserve);
@@ -4170,12 +4177,12 @@ impl Qwen4HipExec {
     /// exceeds its capacity. Single-token and verify calls use `n_tokens = 1`, which the kernel computes
     /// identically to a batched launch.
     /// Runs dense Qwen4 attention over a device KV cache into `attn_o`. Decode/verify/MTP-sized
-    /// launches (`n_tokens <= 4`) use block-level Split-K when `OCAK_QWEN4_ATTN_SPLIT` is not `0`
+    /// launches (`n_tokens <= 5`) use block-level Split-K when `OCAK_QWEN4_ATTN_SPLIT` is not `0`
     /// (`<= 16` can pick the split count); larger prefill batches use the single-block kernel.
-    /// Block-split count for decode/verify-sized launches (`n_tokens <= 4`): default 8,
+    /// Block-split count for decode/verify-sized launches (`n_tokens <= 5`): default 8,
     /// `OCAK_QWEN4_ATTN_SPLIT=0` disables, `2..=16` overrides; prefill-sized batches use 1.
     fn attn_split_count(n_tokens: u32) -> u32 {
-        if n_tokens <= 4 {
+        if n_tokens <= 5 {
             match std::env::var("OCAK_QWEN4_ATTN_SPLIT") {
                 Ok(v) if v == "0" || v.eq_ignore_ascii_case("false") => 1u32,
                 Ok(v) => v
@@ -5413,7 +5420,7 @@ impl Qwen4HipExec {
                     q_rows as u32,
                 )
                 .map_err(be)?;
-        } else if snap && (2..=4).contains(&batch) && dim <= 128 && self.ver_snap_conv[il].is_some() && self.ver_snap_ssm[il].is_some() {
+        } else if snap && (2..=5).contains(&batch) && dim <= 128 && self.ver_snap_conv[il].is_some() && self.ver_snap_ssm[il].is_some() {
             // Verify batch: conv+SiLU, recurrence and gated RMSNorm run batched over all tokens;
             // the conv and SSM snapshots for rollback are written directly after tokens 0..n-2.
             let n_snaps = (batch - 1) as u32;
@@ -5868,7 +5875,7 @@ impl Qwen4HipExec {
         self.gpu_mm_launch(&f.gate_sh, batch, &gs_buf)?;
         self.gpu_mm_launch(&f.up_sh, batch, &us_buf)?;
         if batch < 8
-            && batch * self.n_used <= crate::expert_cache::MAX_IDS
+            && batch * self.n_used <= crate::expert_cache::MAX_IDS_LIMIT
             && self.cache_overlap_ok(f)
             && f.cache.as_ref().is_some_and(|c| c.slots as usize >= batch * self.n_used)
         {
@@ -7359,7 +7366,7 @@ impl Qwen4HipExec {
         let total_ids = batch as u32 * count;
         let srcs = [gb, ub, db];
         let slices = [g_slice, u_slice, d_slice];
-        let miss_bytes = (1 + 2 * crate::expert_cache::MAX_IDS) * 4;
+        let miss_bytes = (1 + 2 * (batch * self.n_used)) * 4;
         let miss_all = self.cache_misses.sub_buffer(0, miss_bytes).map_err(be)?;
         cache
             .resolve_at(
@@ -9577,7 +9584,7 @@ impl Qwen4HipExec {
         Ok(collected)
     }
 
-    /// Runs a verify chunk (2..=4 tokens) in one batch, recording recurrent/PLE rollback snapshots and the
+    /// Runs a verify chunk (2..=5 tokens) in one batch, recording recurrent/PLE rollback snapshots and the
     /// per-position argmax / logits and 4-stream residuals.
     fn run_verify(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
         let _ = self.ensure_kv_cap(pos0 + tokens.len());
@@ -9813,7 +9820,7 @@ impl Qwen4HipExec {
     fn run_verify_argmax_graph(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<bool, EngineError> {
         let n = tokens.len();
         let _ = self.ensure_kv_cap(pos0 + n);
-        if !(2..=4).contains(&n) || n > self.ver_cap + 1 {
+        if !(2..=5).contains(&n) || n > self.ver_cap + 1 {
             return Ok(false);
         }
         let prof_batch = hip_profile_kernels_only() && profile_batch_enabled();
@@ -10984,7 +10991,14 @@ impl Executor for Qwen4HipExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        3
+        if std::env::var("OCAK_MTP_DRAFTS")
+            .ok()
+            .is_some_and(|v| v.parse::<usize>().ok().is_some_and(|n| n >= 4))
+        {
+            4
+        } else {
+            3
+        }
     }
 
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {

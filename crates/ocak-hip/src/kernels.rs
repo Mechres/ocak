@@ -1670,6 +1670,11 @@ DEFINE_QMVB_MIN(qmv4_q5_k, dqi32_q5_k, 4u)
 DEFINE_QMVB_S16(qmv4_q6_k, dqi32_q6_k, 4u)
 DEFINE_QMVB_S16_SUBWARP(qmv4_q6_k_sw8, dqi32_q6_k, 4u, 8u)
 DEFINE_QMVB_S16_SUBWARP(qmv4_q6_k_sw16, dqi32_q6_k, 4u, 16u)
+DEFINE_QMVB_NOMIN(qmv5_q8_0, dqi32_q8_0, 5u)
+DEFINE_QMVB_MIN(qmv5_q5_k, dqi32_q5_k, 5u)
+DEFINE_QMVB_S16(qmv5_q6_k, dqi32_q6_k, 5u)
+DEFINE_QMVB_S16_SUBWARP(qmv5_q6_k_sw8, dqi32_q6_k, 5u, 8u)
+DEFINE_QMVB_S16_SUBWARP(qmv5_q6_k_sw16, dqi32_q6_k, 5u, 16u)
 DEFINE_QMVB_Q2K(qmv3_q2_k, 3u)
 DEFINE_QMVB_S16(qmv3_q3_k, dqi32_q3_k, 3u)
 
@@ -3009,6 +3014,11 @@ pub struct HipKernels {
     qmv4_q6_k: HipFunction,
     qmv4_q6_k_sw8: HipFunction,
     qmv4_q6_k_sw16: HipFunction,
+    qmv5_q8_0: HipFunction,
+    qmv5_q5_k: HipFunction,
+    qmv5_q6_k: HipFunction,
+    qmv5_q6_k_sw8: HipFunction,
+    qmv5_q6_k_sw16: HipFunction,
     qmv2_q2_k: HipFunction,
     qmv2_q3_k: HipFunction,
     qmv2_nvfp4: HipFunction,
@@ -3143,6 +3153,11 @@ impl HipKernels {
             qmv4_q6_k: module.function("qmv4_q6_k")?,
             qmv4_q6_k_sw8: module.function("qmv4_q6_k_sw8")?,
             qmv4_q6_k_sw16: module.function("qmv4_q6_k_sw16")?,
+            qmv5_q8_0: module.function("qmv5_q8_0")?,
+            qmv5_q5_k: module.function("qmv5_q5_k")?,
+            qmv5_q6_k: module.function("qmv5_q6_k")?,
+            qmv5_q6_k_sw8: module.function("qmv5_q6_k_sw8")?,
+            qmv5_q6_k_sw16: module.function("qmv5_q6_k_sw16")?,
             qmv2_q2_k: module.function("qmv2_q2_k")?,
             qmv2_q3_k: module.function("qmv2_q3_k")?,
             qmv2_nvfp4: module.function("qmv2_nvfp4")?,
@@ -3595,16 +3610,29 @@ impl HipKernels {
                 _ => Err(HipError::InvalidArg(format!("use HipIqKernels for {ty:?}"))),
             };
         }
-        if batch == 4 {
+        if batch == 4 || batch == 5 {
             if qmv_batch_subwarp_enabled() && ty == HipWType::Q6K && matches!(k / 32, 8 | 16) {
                 let group = if k / 32 == 8 { 8u32 } else { 16u32 };
-                let func = if group == 8 { &self.qmv4_q6_k_sw8 } else { &self.qmv4_q6_k_sw16 };
+                let func = if batch == 4 {
+                    if group == 8 {
+                        &self.qmv4_q6_k_sw8
+                    } else {
+                        &self.qmv4_q6_k_sw16
+                    }
+                } else if group == 8 {
+                    &self.qmv5_q6_k_sw8
+                } else {
+                    &self.qmv5_q6_k_sw16
+                };
                 return self.launch_qmv_b_sw(func, group, stream, w, xq, xsc, y, k, m, ty.row_bytes(k));
             }
-            match ty {
-                HipWType::Q8_0 => return self.launch_qmv_batch(&self.qmv4_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                HipWType::Q5K => return self.launch_qmv_batch(&self.qmv4_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
-                HipWType::Q6K => return self.launch_qmv_batch(&self.qmv4_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+            match (batch, ty) {
+                (4, HipWType::Q8_0) => return self.launch_qmv_batch(&self.qmv4_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (4, HipWType::Q5K) => return self.launch_qmv_batch(&self.qmv4_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (4, HipWType::Q6K) => return self.launch_qmv_batch(&self.qmv4_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (5, HipWType::Q8_0) => return self.launch_qmv_batch(&self.qmv5_q8_0, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (5, HipWType::Q5K) => return self.launch_qmv_batch(&self.qmv5_q5_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
+                (5, HipWType::Q6K) => return self.launch_qmv_batch(&self.qmv5_q6_k, stream, w, xq, xsc, y, k, m, ty.row_bytes(k)),
                 _ => {}
             }
         }

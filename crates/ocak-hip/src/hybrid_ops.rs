@@ -2546,7 +2546,7 @@ impl HipHybridOps {
         if n_tokens == 0 {
             return Ok(());
         }
-        if n_splits == 1 && n_tokens > 4 && std::env::var("OCAK_QWEN4_DENSE_GQA").map_or(true, |v| v != "0") {
+        if n_splits == 1 && n_tokens > 5 && std::env::var("OCAK_QWEN4_DENSE_GQA").map_or(true, |v| v != "0") {
             let groups_per_kv = (n_heads / n_kv).div_ceil(8u32);
             let old_gqa = std::env::var_os("OCAK_QWEN4_DENSE_GQA_OLD").is_some();
             let mut qp = q.as_device_ptr();
