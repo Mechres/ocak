@@ -566,6 +566,28 @@ pub fn row_dot(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
     row_dot_scalar(ty, w, x)
 }
 
+/// Row chunk size for parallel `gemv` / `gemv_multi`.
+/// Default keeps small chunks (32 / 128); `OCAK_CPU_COARSE_CHUNKS=1|2` partitions rows into
+/// 1 or 2 contiguous 16-row-aligned slices per thread (tested on Zen 2 6C/12T: slower by 3.6-4.5%).
+#[inline]
+fn gemv_chunk(m: usize) -> usize {
+    static MODE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        std::env::var("OCAK_CPU_COARSE_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0)
+    });
+    if mode > 0 {
+        let n_threads = crate::pool::num_threads();
+        (m.div_ceil(n_threads * mode).max(16) + 15) & !15
+    } else if m >= 32768 {
+        128
+    } else {
+        32
+    }
+}
+
 /// y[r] = dot(W row r, x) for r in 0..m. `w` holds m rows of `row_bytes(k)` bytes.
 /// Every quantised type (all but F32/F16/BF16) uses integer dots against a Q8-quantised `x` (AVX2; `OCAK_CPU_Q8=0` turns it off).
 pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
@@ -576,7 +598,7 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
             if m <= 64 {
                 crate::q8::rows_dot_q8(ty, &w[..m * rb], rb, a, &mut y[..m]);
             } else {
-                let chunk = if m >= 32768 { 128 } else { 32 };
+                let chunk = gemv_chunk(m);
                 let n_chunks = m.div_ceil(chunk);
                 let y_ptr = SyncMutF32(y.as_mut_ptr());
                 crate::pool::parallel_for(n_chunks, |ci| {
@@ -633,7 +655,7 @@ pub fn gemv_multi(x: &[f32], k: usize, targets: &mut [(GgmlType, &[u8], &mut [f3
             }
             return;
         }
-        let chunk = if total_m >= 32768 { 128 } else { 32 };
+        let chunk = gemv_chunk(total_m);
         let mut prefix = [0usize; MAX_T + 1];
         for i in 0..nt {
             prefix[i + 1] = prefix[i] + ms[i].div_ceil(chunk);
