@@ -161,15 +161,20 @@ impl Speech {
         }
     }
 
-    /// The text of a second of a live conversation in, about a second of sound out. The voice keeps the pace: what does not fit
-    /// into this second is said in the next one, and `last` says all that is left. `tokens` may be empty.
-    pub fn live(&mut self, tokens: &[u32], hidden: &[f32], last: bool) -> Result<Vec<f32>, EngineError> {
+    /// The text of a second of a live conversation in, about a second of sound out. `out` gets each piece as soon as it is made,
+    /// and whether the speech ends with it. About every 25 seconds there are two pieces, and with `last` there can be many.
+    /// The voice keeps the pace: what does not fit into this second is said in the next one, and `last` says all that is left.
+    /// `tokens` may be empty.
+    pub fn live(&mut self, tokens: &[u32], hidden: &[f32], last: bool, mut out: impl FnMut(Vec<f32>, bool)) -> Result<(), EngineError> {
         if self.state != State::Waiting {
             return Err(bad("this speech has ended"));
         }
         let first = self.talk.n_codes() == 0;
         if first && tokens.is_empty() {
-            return Ok(Vec::new());
+            if last {
+                out(Vec::new(), true);
+            }
+            return Ok(());
         }
         self.state = State::Ended;
         match last {
@@ -178,20 +183,34 @@ impl Speech {
                 .talk
                 .text_with(tokens, hidden, false, if first { 0 } else { LIVE_CODES }, LIVE_CODES)?,
         }
-        let mut codes = Vec::with_capacity(LIVE_CODES);
-        while let Some(c) = self.talk.next_code()? {
-            codes.push(c);
-        }
-        let mut audio = self.sound.push(&codes)?;
-        if last {
-            audio.extend(self.sound.finish()?);
-        } else {
-            if first && audio.is_empty() {
-                audio = self.sound.push_early()?;
+        let mut silent = true;
+        loop {
+            let mut codes = Vec::with_capacity(CODES_AT_ONCE);
+            while codes.len() < CODES_AT_ONCE {
+                let Some(c) = self.talk.next_code()? else { break };
+                codes.push(c);
             }
-            self.state = State::Waiting;
+            let audio = self.sound.push(&codes)?;
+            if !audio.is_empty() {
+                silent = false;
+                out(audio, false);
+            }
+            if codes.len() < CODES_AT_ONCE {
+                break;
+            }
         }
-        Ok(audio)
+        if last {
+            out(self.sound.finish()?, true);
+            return Ok(());
+        }
+        if first && silent {
+            let audio = self.sound.push_early()?;
+            if !audio.is_empty() {
+                out(audio, false);
+            }
+        }
+        self.state = State::Waiting;
+        Ok(())
     }
 
     /// Whether all audio is out.
@@ -283,6 +302,32 @@ mod tests {
             "{long:.1} s of speech in {took:.1} s: {:.2} s per second of computing; the first piece after {wait:.2} s at most",
             long / took
         );
+    }
+
+    /// 30 seconds of a live conversation: only the last piece may be longer than a second, also where two are made, and nothing
+    /// is lost.
+    /// `OCAK_TEST_MINICPMO_SPEECH=<folder of the GGUF files>`.
+    #[test]
+    #[ignore]
+    fn live_sound_comes_in_pieces() {
+        let voice = voice();
+        let (mut s, mut pieces, mut long) = (voice.start(Sampling::default()).unwrap(), Vec::new(), 0);
+        for i in 0..30 {
+            let tokens = [1000 + 37 * i, 1211 + 37 * i, 1422 + 37 * i];
+            let mut n = 0;
+            s.live(&tokens, &vec![0.0; 3 * voice.hidden_size()], i == 29, |a, ends| {
+                assert!(a.len() <= SAMPLE_RATE as usize || ends, "{} samples at once", a.len());
+                assert!(!ends || i == 29);
+                (n, long) = (n + 1, long + a.len());
+            })
+            .unwrap();
+            pieces.push(n);
+        }
+        assert!(
+            s.ended() && pieces[1..29].iter().all(|n| (1..=2).contains(n)) && pieces[1..29].contains(&2),
+            "{pieces:?}"
+        );
+        assert_eq!(long, (s.talk.n_codes() + 3) * 960);
     }
 
     /// Text to audio in pieces, with the text of the reference's fixture. Its random hidden states make the model stop
