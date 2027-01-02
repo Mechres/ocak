@@ -333,6 +333,12 @@ enum Cmd {
         /// Also for models that gain little from it (mixture of experts)
         #[arg(long)]
         force: bool,
+        /// Preserve the first and last N layers at their original quantization for higher quality
+        #[arg(long, default_value_t = 0)]
+        keep_edges: usize,
+        /// Shrink only 3D MoE routed-expert tensors, leaving attention and shared weights untouched
+        #[arg(long)]
+        experts_only: bool,
         #[arg(long, env = "OCAK_MODELS_DIR")]
         models_dir: Option<PathBuf>,
     },
@@ -726,10 +732,13 @@ async fn async_main(cli: Cli) -> Result<()> {
             model,
             out,
             force,
+            keep_edges,
+            experts_only,
             models_dir,
         } => {
             let dir = models_dir.unwrap_or_else(default_models_dir);
-            tokio::task::spawn_blocking(move || shrink::run(&model, &dir, out, force)).await??;
+            let opts = ocak_gguf::shrink::ShrinkOpts { keep_edges, experts_only };
+            tokio::task::spawn_blocking(move || shrink::run(&model, &dir, out, force, opts)).await??;
         }
         Cmd::SplitExperts {
             model,

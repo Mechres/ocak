@@ -58,18 +58,18 @@ fn disk_free(dir: &Path) -> Option<u64> {
     }
 }
 
-pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool) -> Result<()> {
+pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool, opts: shrink::ShrinkOpts) -> Result<()> {
     let src = crate::assess::resolve(model, models_dir)?;
     let g = GgufFile::open(&src).with_context(|| format!("reading {}", src.display()))?;
-    if !force && !ocak_engine::fit::can_shrink(&g).map_err(|e| anyhow::anyhow!("{e}"))? {
+    if !force && !opts.experts_only && !ocak_engine::fit::can_shrink(&g).map_err(|e| anyhow::anyhow!("{e}"))? {
         bail!(
             "this is a mixture-of-experts model or one with its own executor: Ocak keeps what does not fit in system RAM at little cost, \
-             so a 3-bit copy would lose quality for a small gain (--force makes one anyway)"
+             so a 3-bit copy would lose quality for a small gain (--force or --experts-only makes one anyway)"
         );
     }
-    let Some(small) = shrink::shrunk_header(&g) else {
+    let Some(small) = shrink::shrunk_header_with(&g, opts) else {
         bail!(
-            "{} would hardly get smaller: its large matrices are at about 3 bits or less already",
+            "{} would hardly get smaller: its target matrices are at about 3 bits or less already",
             src.display()
         );
     };
@@ -93,7 +93,7 @@ pub fn run(model: &str, models_dir: &Path, out: Option<PathBuf>, force: bool) ->
     drop(g);
     let tty = std::io::stderr().is_terminal();
     let mut shown = u64::MAX;
-    shrink::shrink(&src, &dst, &mut |read, total| {
+    shrink::shrink_with(&src, &dst, opts, &mut |read, total| {
         let pct = read * 100 / total.max(1);
         if tty && pct != shown {
             shown = pct;

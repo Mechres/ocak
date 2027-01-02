@@ -18,30 +18,75 @@ const SHRINK: [&str; 7] = [
     "ffn_down.weight",
 ];
 
+/// Stacked 3D MoE routed-expert tensors shrunk when `ShrinkOpts::experts_only` is set.
+const SHRINK_EXPERTS: [&str; 4] = [
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_up_exps.weight",
+];
+
+/// Options controlling which tensors `shrink_with` re-quantizes to Q3_K.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShrinkOpts {
+    /// Keep the first `keep_edges` and last `keep_edges` transformer layers at their original precision.
+    pub keep_edges: usize,
+    /// Shrink only 3D MoE routed-expert tensors (`ffn_*_exps.weight`), keeping attention/shared weights intact.
+    pub experts_only: bool,
+}
+
 /// `general.file_type` of llama.cpp's "mostly Q3_K, small".
 const FTYPE_Q3_K_S: u32 = 11;
 
+fn max_layer_count(g: &GgufFile) -> usize {
+    g.tensors
+        .iter()
+        .filter_map(|t| t.name.strip_prefix("blk.")?.split_once('.')?.0.parse::<usize>().ok())
+        .max()
+        .map_or(0, |m| m + 1)
+}
+
 /// Bytes of `t` as Q3_K, when it is one of the matrices to shrink and gets smaller.
-fn shrunk_bytes(t: &TensorInfo) -> Option<u64> {
-    let (_, rest) = t.name.strip_prefix("blk.")?.split_once('.')?;
-    let whole = t.n_cols().is_multiple_of(QK_K) && t.n_dims == 2;
-    if !SHRINK.contains(&rest) || !whole || !t.ty.dequant_supported() {
+fn shrunk_bytes_with(t: &TensorInfo, n_layers: usize, opts: ShrinkOpts) -> Option<u64> {
+    let (idx_s, rest) = t.name.strip_prefix("blk.")?.split_once('.')?;
+    let idx: usize = idx_s.parse().ok()?;
+    if opts.keep_edges > 0 && n_layers > 0 && (idx < opts.keep_edges || idx + opts.keep_edges >= n_layers) {
         return None;
     }
-    let n = GgmlType::Q3K.row_bytes(t.n_cols())? as u64 * t.n_rows() as u64;
+    let whole_k = t.n_cols().is_multiple_of(QK_K);
+    let ok = if opts.experts_only {
+        t.n_dims == 3 && SHRINK_EXPERTS.contains(&rest) && whole_k
+    } else {
+        t.n_dims == 2 && SHRINK.contains(&rest) && whole_k
+    };
+    if !ok || !t.ty.dequant_supported() {
+        return None;
+    }
+    let total_rows = if t.n_dims == 3 {
+        t.ne[1] as usize * t.ne[2] as usize
+    } else {
+        t.n_rows()
+    };
+    let n = GgmlType::Q3K.row_bytes(t.n_cols())? as u64 * total_rows as u64;
     (n < t.n_bytes).then_some(n)
 }
 
 /// `g`'s header as `shrink` would leave it (types, sizes, file length; no data), for memory estimates. `None` when
 /// less than a twentieth would be saved.
 pub fn shrunk_header(g: &GgufFile) -> Option<GgufFile> {
+    shrunk_header_with(g, ShrinkOpts::default())
+}
+
+/// Like `shrunk_header`, with explicit `ShrinkOpts`.
+pub fn shrunk_header_with(g: &GgufFile, opts: ShrinkOpts) -> Option<GgufFile> {
+    let n_layers = max_layer_count(g);
     let mut saved = 0;
     let tensors = g
         .tensors
         .iter()
         .map(|t| {
             let mut t = t.clone();
-            if let Some(n) = shrunk_bytes(&t) {
+            if let Some(n) = shrunk_bytes_with(&t, n_layers, opts) {
                 saved += t.n_bytes - n;
                 t.n_bytes = n;
                 t.ty = GgmlType::Q3K;
@@ -75,9 +120,14 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(s.as_bytes());
 }
 
-/// Re-quantizes one matrix, rows spread over the CPU's threads.
+/// Re-quantizes one matrix (2D or 3D stacked experts), rows spread over the CPU's threads.
 fn convert(t: &TensorInfo, src: &[u8]) -> Result<Vec<u8>, GgufError> {
-    let (k, rows) = (t.n_cols(), t.n_rows());
+    let k = t.n_cols();
+    let rows = if t.n_dims == 3 {
+        t.ne[1] as usize * t.ne[2] as usize
+    } else {
+        t.n_rows()
+    };
     let src_row = t.row_bytes();
     let dst_row = GgmlType::Q3K.row_bytes(k).unwrap_or(0);
     let mut dst = vec![0u8; dst_row * rows];
@@ -111,6 +161,11 @@ fn convert(t: &TensorInfo, src: &[u8]) -> Result<Vec<u8>, GgufError> {
 /// Writes the shrunk copy of the model at `src` to `dst` (via `dst` + `.partial`; an existing `dst` is an error).
 /// `progress` gets the bytes read so far and in total.
 pub fn shrink(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
+    shrink_with(src, dst, ShrinkOpts::default(), progress)
+}
+
+/// Like `shrink`, with explicit `ShrinkOpts` (`--keep-edges`, `--experts-only`).
+pub fn shrink_with(src: &Path, dst: &Path, opts: ShrinkOpts, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
     if dst.exists() {
         return Err(GgufError::Bad(format!("{} exists already", dst.display())));
     }
@@ -118,7 +173,7 @@ pub fn shrink(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64, u64)) -> Res
     let mut partial = dst.as_os_str().to_owned();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
-    let done = write(&g, &partial, progress).and_then(|()| {
+    let done = write(&g, &partial, opts, progress).and_then(|()| {
         // Reads back like any model before it gets its name.
         GgufFile::open_as_stored(&partial)?;
         Ok(std::fs::rename(&partial, dst)?)
@@ -129,7 +184,8 @@ pub fn shrink(src: &Path, dst: &Path, progress: &mut dyn FnMut(u64, u64)) -> Res
     done
 }
 
-fn write(g: &GgufFile, path: &Path, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
+fn write(g: &GgufFile, path: &Path, opts: ShrinkOpts, progress: &mut dyn FnMut(u64, u64)) -> Result<(), GgufError> {
+    let n_layers = max_layer_count(g);
     let align = g.alignment;
     let pad = |n: u64| n.div_ceil(align) * align;
     // Metadata is copied byte for byte, except what no longer holds.
@@ -156,7 +212,7 @@ fn write(g: &GgufFile, path: &Path, progress: &mut dyn FnMut(u64, u64)) -> Resul
         if t.ty.block().is_none() {
             return Err(GgufError::Bad(format!("tensor {} has the unknown type {}", t.name, t.ty.name())));
         }
-        let (ty, n) = match shrunk_bytes(t) {
+        let (ty, n) = match shrunk_bytes_with(t, n_layers, opts) {
             Some(n) => {
                 changed += 1;
                 (GgmlType::Q3K, n)
@@ -186,7 +242,7 @@ fn write(g: &GgufFile, path: &Path, progress: &mut dyn FnMut(u64, u64)) -> Resul
     let zeros = vec![0u8; align as usize];
     for t in &g.tensors {
         let src = g.tensor_data(t);
-        let n = if shrunk_bytes(t).is_some() {
+        let n = if shrunk_bytes_with(t, n_layers, opts).is_some() {
             let d = convert(t, src)?;
             out.write_all(&d)?;
             d.len()
@@ -285,6 +341,79 @@ mod tests {
         assert!(shrink(&dst, &dir.join("again.gguf"), &mut |_, _| {}).is_err());
         assert!(!dir.join("again.gguf.partial").exists());
         assert!(shrink(&src, &dst, &mut |_, _| {}).is_err(), "must not overwrite");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keep_edges_and_experts_only() {
+        let dir = std::env::temp_dir().join(format!("ocak-shrink-opts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("moe-F32.gguf");
+        let dst_edges = dir.join("edges.gguf");
+        let dst_exp = dir.join("exp.gguf");
+        let mut b = Vec::new();
+        b.extend_from_slice(b"GGUF");
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&4u64.to_le_bytes()); // 4 tensors
+        b.extend_from_slice(&1u64.to_le_bytes()); // 1 kv
+        put_str(&mut b, "general.architecture");
+        b.extend_from_slice(&8u32.to_le_bytes());
+        put_str(&mut b, "llama");
+        // 3 layers (0, 1, 2): dense ffn_up on 0, 1, 2 + 3D ffn_gate_exps on layer 1
+        let mut off = 0u64;
+        for (name, dims) in [
+            ("blk.0.ffn_up.weight", vec![256u64, 8]),
+            ("blk.1.ffn_up.weight", vec![256u64, 8]),
+            ("blk.2.ffn_up.weight", vec![256u64, 8]),
+            ("blk.1.ffn_gate_exps.weight", vec![256u64, 8, 4]),
+        ] {
+            put_str(&mut b, name);
+            b.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in &dims {
+                b.extend_from_slice(&d.to_le_bytes());
+            }
+            b.extend_from_slice(&0u32.to_le_bytes()); // F32
+            b.extend_from_slice(&off.to_le_bytes());
+            let elems: u64 = dims.iter().product();
+            off += elems * 4;
+        }
+        b.resize(b.len().div_ceil(32) * 32, 0);
+        for i in 0..off / 4 {
+            let v = ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0;
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&src, &b).unwrap();
+
+        // 1. keep_edges = 1 preserves layer 0 and layer 2, shrinks layer 1 dense only
+        shrink_with(
+            &src,
+            &dst_edges,
+            ShrinkOpts {
+                keep_edges: 1,
+                experts_only: false,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let ze = GgufFile::open(&dst_edges).unwrap();
+        let te: Vec<_> = ze.tensors.iter().map(|t| t.ty).collect();
+        assert_eq!(te, [GgmlType::F32, GgmlType::Q3K, GgmlType::F32, GgmlType::F32]);
+
+        // 2. experts_only = true shrinks only the 3D expert tensor
+        shrink_with(
+            &src,
+            &dst_exp,
+            ShrinkOpts {
+                keep_edges: 0,
+                experts_only: true,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let zx = GgufFile::open(&dst_exp).unwrap();
+        let tx: Vec<_> = zx.tensors.iter().map(|t| t.ty).collect();
+        assert_eq!(tx, [GgmlType::F32, GgmlType::F32, GgmlType::F32, GgmlType::Q3K]);
+
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
