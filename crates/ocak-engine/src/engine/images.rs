@@ -28,7 +28,7 @@ pub(super) fn inside_image(spans: &[ImageSpan], images: &[std::sync::Arc<crate::
 }
 
 /// The token that stands for one image in a prompt (expanded to one token per image embedding): Gemma 4
-/// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<image_soft_token>` (between `<start_of_image>` and
+/// `<|image|>` (between `<|image>` and `<image|>`), Gemma 3 `<unused0>` (between `<start_of_image>` and
 /// `<end_of_image>`), Qwen-VL `<|image_pad|>` (between `<|vision_start|>` and `<|vision_end|>`),
 /// Inkling-2 `<|unused_200054|>` (a message of its own, `<|content_image|>`).
 /// The audio placeholder token (expanded to one token per 40 ms of audio): Gemma 4 `<|audio|>` (between `<|audio>`

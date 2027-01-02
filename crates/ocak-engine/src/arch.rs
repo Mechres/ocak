@@ -254,7 +254,9 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         act_gelu: true,
         scale_embd_sqrt: true,
         image_linear_positions: true,
-        image_pad_token: "<image_soft_token>",
+        // Not `<image_soft_token>`: it is past the vocabulary of some files (ggml-org's). Only its place counts, the rows come
+        // from the picture.
+        image_pad_token: "<unused0>",
         ..ArchSpec::base("gemma3")
     },
     ArchSpec {

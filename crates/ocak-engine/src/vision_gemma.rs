@@ -143,6 +143,16 @@ impl Lin {
     }
 }
 
+/// The two FFN matrices in the order they run. Some Gemma 3 files (ggml-org's) have their names the other way round.
+fn ffn_in_order(up: Lin, down: Lin, n_embd: usize) -> (Lin, Lin) {
+    let (k, m) = up.dims();
+    if k != n_embd && m == n_embd && down.dims() == (n_embd, k) {
+        (down, up)
+    } else {
+        (up, down)
+    }
+}
+
 pub(crate) struct GBlock {
     pub ln1_w: Vec<f32>,
     pub ln1_b: Option<Vec<f32>>,
@@ -259,6 +269,11 @@ impl GemmaVisionEncoder {
         let mut blocks = Vec::with_capacity(n_blk);
         for i in 0..n_blk {
             let p = |s: &str| format!("v.blk.{i}.{s}");
+            let (up, down) = ffn_in_order(
+                Lin::load(&g, &p("ffn_up"), clamped)?,
+                Lin::load(&g, &p("ffn_down"), clamped)?,
+                n_embd,
+            );
             blocks.push(GBlock {
                 ln1_w: req_f32(&g, &p("ln1.weight"))?,
                 ln1_b: opt_f32(&g, &p("ln1.bias"))?,
@@ -271,13 +286,13 @@ impl GemmaVisionEncoder {
                 attn_post: opt_f32(&g, &p("attn_post_norm.weight"))?,
                 ln2_w: req_f32(&g, &p("ln2.weight"))?,
                 ln2_b: opt_f32(&g, &p("ln2.bias"))?,
-                up: Lin::load(&g, &p("ffn_up"), clamped)?,
+                up,
                 gate: if g.tensor(&p("ffn_gate.weight")).is_some() {
                     Some(Lin::load(&g, &p("ffn_gate"), clamped)?)
                 } else {
                     None
                 },
-                down: Lin::load(&g, &p("ffn_down"), clamped)?,
+                down,
                 ffn_post: opt_f32(&g, &p("ffn_post_norm.weight"))?,
             });
         }
@@ -1056,6 +1071,20 @@ mod tests {
         assert_eq!(pad_to_square(&sq, 16, 16, 16), sq);
     }
 
+    #[test]
+    fn ffn_matrices_with_swapped_names_are_put_in_order() {
+        let lin = |k: usize, m: usize| Lin {
+            w: LinW::Dense { w: vec![0.0; k * m], k, m },
+            b: None,
+            clamp: None,
+        };
+        let dims = |(up, down): (Lin, Lin)| (up.dims(), down.dims());
+        assert_eq!(dims(ffn_in_order(lin(3, 5), lin(5, 3), 3)), ((3, 5), (5, 3)));
+        assert_eq!(dims(ffn_in_order(lin(5, 3), lin(3, 5), 3)), ((3, 5), (5, 3)));
+        // Matrices that fit neither way stay as they are, for the shape check to refuse.
+        assert_eq!(dims(ffn_in_order(lin(5, 3), lin(3, 4), 3)), ((5, 3), (3, 4)));
+    }
+
     /// Every real projector passes the load-time shape checks (skips without the files), and a mismatched layer is
     /// refused by name.
     #[test]
@@ -1170,7 +1199,7 @@ mod tests {
         let (open, close) = match eng.cfg.arch.as_str() {
             "gemma4" => ("<|turn>user\n<|image><|image|><image|>", "<turn|>\n<|turn>model\n"),
             _ => (
-                "<start_of_turn>user\n<start_of_image><image_soft_token><end_of_image>",
+                "<start_of_turn>user\n<start_of_image><unused0><end_of_image>",
                 "<end_of_turn>\n<start_of_turn>model\n",
             ),
         };

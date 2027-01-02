@@ -62,7 +62,7 @@ fn main() {
                     .unwrap_or_default();
                 let marker = match arch.as_str() {
                     "gemma4" => "<|image><|image|><image|>",
-                    "gemma3" => "<start_of_image><image_soft_token><end_of_image>",
+                    "gemma3" => "<start_of_image><unused0><end_of_image>",
                     "muse-glimmer" => "<|image_start|><|patch|><|image_end|>",
                     "inkling2_loop" => "<|unused_200054|>",
                     _ if minicpm => "<image_id>0</image_id><image>",
