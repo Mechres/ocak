@@ -1,0 +1,136 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+// Experimental small-batch (1..8 tokens) packed-fp16 matvec (opt-in via OCAK_QMV_P16=1).
+// Uses dqi32 block unpacking once per 32-weight block, converts unpacked int8 weights to 16
+// f16vec2 pairs via IEEE-754 mantissa insertion, and accumulates with v_pk_fma_f16 against
+// block-normalized fp16 activations from pack_f16.comp.
+// Measured negative on Vega 7 (-4% batch=1, -34% batch=6 verify) vs qmv_q8.comp due to 2x
+// activation bandwidth (64 vs 32 bytes/block) and higher VGPR pressure.
+#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
+#define HAS_MIN
+#endif
+#define MAXB 8u
+#if defined(IQ1_S) || defined(IQ1_M)
+#define TBL_LO 8592u
+#define TBL_HI 12688u
+#elif defined(IQ2_XS)
+#define TBL_LO 0u
+#define TBL_HI 1024u
+#elif defined(IQ2_XXS)
+#define TBL_LO 1792u
+#define TBL_HI 2448u
+#elif defined(IQ2_S)
+#define TBL_LO 2448u
+#define TBL_HI 4496u
+#elif defined(IQ3_XXS)
+#define TBL_LO 1024u
+#define TBL_HI 1920u
+#elif defined(IQ3_S)
+#define TBL_LO 1280u
+#define TBL_HI 1792u
+#elif defined(IQ4_NL) || defined(IQ4_XS)
+#define TBL_LO 1920u
+#define TBL_HI 1936u
+#endif
+#if defined(IQ2_XS)
+#define SMASK_LO 12688u
+#define SMASK_N 256u
+#elif defined(IQ2_S)
+#define SMASK_LO 12944u
+#define SMASK_N 512u
+#endif
+#if defined(TBL_LO)
+#define RPW 16u
+#define TBL(i) stab[(i) - TBL_LO]
+#else
+#define RPW 4u
+#endif
+layout(local_size_x = 32, local_size_y = RPW) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(set = 0, binding = 1) readonly buffer XF4 { uvec4 xf4[]; };
+layout(set = 0, binding = 2) readonly buffer XS { vec4 xsc[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 4) readonly buffer T { uint tbl[]; };
+layout(push_constant) uniform PC { uint w_off; uint q_off4; uint s_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; } pc;
+
+#ifdef TBL_LO
+shared uint stab[TBL_HI - TBL_LO];
+#endif
+#ifdef SMASK_LO
+shared uint smask[SMASK_N];
+#endif
+#include "dequant_i8.glsl"
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * RPW + gl_LocalInvocationID.y;
+#ifdef TBL_LO
+    for (uint i = gl_LocalInvocationIndex; i < TBL_HI - TBL_LO; i += 32u * RPW) stab[i] = tbl[TBL_LO + i];
+#ifdef SMASK_LO
+    for (uint i = gl_LocalInvocationIndex; i < SMASK_N; i += 32u * RPW) smask[i] = tbl[SMASK_LO + i];
+#endif
+    barrier();
+#endif
+    float acc[MAXB];
+    for (uint t = 0u; t < MAXB; t++) acc[t] = 0.0;
+    if (row < pc.m) {
+        uint rb = pc.w_off + row * pc.row_bytes;
+        uint kblocks = pc.k >> 5;
+        for (uint blk = tid; blk < kblocks; blk += 32u) {
+            uint q[8];
+            vec4 dm;
+            dqi32(rb, blk, q, dm);
+            f16vec2 we[8];
+            f16vec2 wo[8];
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint f = q[j] ^ 0x80808080u;
+                we[j] = unpackFloat2x16((f & 0x00FF00FFu) | 0x64006400u) - f16vec2(1152.0);
+                wo[j] = unpackFloat2x16(((f >> 8) & 0x00FF00FFu) | 0x64006400u) - f16vec2(1152.0);
+            }
+            for (uint t = 0u; t < MAXB; t++) {
+                if (t < pc.batch) {
+                    uint xb = t * kblocks + blk;
+                    uvec4 x0 = xf4[pc.q_off4 + xb * 4u];
+                    uvec4 x1 = xf4[pc.q_off4 + xb * 4u + 1u];
+                    uvec4 x2 = xf4[pc.q_off4 + xb * 4u + 2u];
+                    uvec4 x3 = xf4[pc.q_off4 + xb * 4u + 3u];
+                    f16vec2 s0 = we[0] * unpackFloat2x16(x0.x);
+                    s0 = fma(wo[0], unpackFloat2x16(x0.y), s0);
+                    s0 = fma(we[1], unpackFloat2x16(x0.z), s0);
+                    s0 = fma(wo[1], unpackFloat2x16(x0.w), s0);
+                    s0 = fma(we[2], unpackFloat2x16(x1.x), s0);
+                    s0 = fma(wo[2], unpackFloat2x16(x1.y), s0);
+                    s0 = fma(we[3], unpackFloat2x16(x1.z), s0);
+                    s0 = fma(wo[3], unpackFloat2x16(x1.w), s0);
+                    f16vec2 s1 = we[4] * unpackFloat2x16(x2.x);
+                    s1 = fma(wo[4], unpackFloat2x16(x2.y), s1);
+                    s1 = fma(we[5], unpackFloat2x16(x2.z), s1);
+                    s1 = fma(wo[5], unpackFloat2x16(x2.w), s1);
+                    s1 = fma(we[6], unpackFloat2x16(x3.x), s1);
+                    s1 = fma(wo[6], unpackFloat2x16(x3.y), s1);
+                    s1 = fma(we[7], unpackFloat2x16(x3.z), s1);
+                    s1 = fma(wo[7], unpackFloat2x16(x3.w), s1);
+                    vec4 xs = xsc[pc.s_off + xb];
+                    float i0 = float(s0.x) + float(s0.y);
+                    float i1 = float(s1.x) + float(s1.y);
+#ifdef HAS_MIN
+                    acc[t] += xs.x * (dm.x * i0 + dm.y * i1) - (dm.z * xs.y + dm.w * xs.z);
+#else
+                    acc[t] += xs.x * (dm.x * i0 + dm.y * i1);
+#endif
+                }
+            }
+        }
+    }
+    for (uint t = 0u; t < MAXB; t++) {
+        if (t >= pc.batch) break;
+        float r = subgroupClusteredAdd(acc[t], 32u);
+        if (tid == 0u && row < pc.m) y[pc.y_off + t * pc.m + row] = r;
+    }
+}

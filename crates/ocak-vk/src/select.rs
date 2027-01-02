@@ -392,6 +392,12 @@ pub(crate) fn row_tiles(radv: bool, int8_dot: bool) -> bool {
     }
 }
 
+/// Experimental opt-in packed-fp16 small-batch matvec (`OCAK_QMV_P16=1`, off by default).
+/// Measured negative on Vega 7 (-4% batch=1, -34% batch=6 verify) vs `qmv_q8.comp`.
+pub(crate) fn qmv_p16(has_fp16: bool) -> bool {
+    has_fp16 && std::env::var("OCAK_QMV_P16").is_ok_and(|v| v == "1")
+}
+
 /// Smallest batch that uses the tiled prefill matmul (env `OCAK_QMMT_MIN`, default 9 = `qmv_q8` `MAXB + 1`).
 pub(crate) fn qmmt_min_batch(vendor_id: u32, integrated: bool) -> u32 {
     static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();

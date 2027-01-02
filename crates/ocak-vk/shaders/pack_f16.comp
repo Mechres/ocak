@@ -1,0 +1,31 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Pack activations into block-normalized fp16 pairs for the experimental packed-fp16 matvec
+// (qmv_p16.comp, opt-in via OCAK_QMV_P16=1; negative result on Vega 7).
+// Block b covers x[x_off + 32 b .. +32] (rows of k floats, k % 32 == 0).
+// Output per block: 8 uvec2 (64 bytes) of normalized fp16 in [-1, 1], with each 4-element group
+// (x0, x1, x2, x3) paired as (x0, x2) and (x1, x3) to match the byte-mask unpacking of dqi32,
+// plus sc[s_off + b] = (amax, sum(x[0..16]), sum(x[16..32]), 0).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(set = 0, binding = 1) writeonly buffer Q { uvec2 xf2[]; };
+layout(set = 0, binding = 2) writeonly buffer S { vec4 sc[]; };
+layout(push_constant) uniform PC { uint x_off4; uint q_off2; uint s_off; uint n_blocks; } pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint blk = gid >> 3;
+    uint lane = gid & 7u;
+    if (blk >= pc.n_blocks) return;
+    vec4 v = x4[pc.x_off4 + gid];
+    float amax = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    amax = subgroupClusteredMax(amax, 8u);
+    float inv = (amax > 0.0) ? (1.0 / amax) : 0.0;
+    vec4 vn = v * inv;
+    xf2[pc.q_off2 + gid] = uvec2(packHalf2x16(vec2(vn.x, vn.z)), packHalf2x16(vec2(vn.y, vn.w)));
+    float s = v.x + v.y + v.z + v.w;
+    float tot = subgroupClusteredAdd(s, 8u);
+    float s0 = subgroupClusteredAdd(lane < 4u ? s : 0.0, 8u);
+    float s1 = tot - s0;
+    if (lane == 0u) sc[pc.s_off + blk] = vec4(amax, s0, s1, 0.0);
+}

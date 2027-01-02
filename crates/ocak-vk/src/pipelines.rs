@@ -329,6 +329,10 @@ pub(crate) struct Pipelines {
     /// qmm_q8 -DACT256 (same order as qmmq) and its 256-group quantizer (OCAK_PREFILL_Q256).
     pub(crate) qmmq256: Vec<PipelineBundle>,
     pub(crate) quant_q8_256: PipelineBundle,
+    /// Activation packer for experimental `qmv_p16` (`pack_f16.comp`); built only when `OCAK_QMV_P16=1`.
+    pub(crate) pack_f16: Option<PipelineBundle>,
+    /// Experimental packed-fp16 small-batch matvec (`qmv_p16.comp`, 1..8 tokens); empty unless `OCAK_QMV_P16=1`.
+    pub(crate) qmv_p16: Vec<PipelineBundle>,
     /// Fused swiglu+quantize for the grouped down projection (OCAK_SWIGLU_FUSE=1).
     pub(crate) quant_swiglu_q8: PipelineBundle,
     /// Integer-dot small-batch matvecs, indexed by qmmq_index.
@@ -543,6 +547,8 @@ impl Pipelines {
         .chain(self.qmmqgcm.iter())
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
+        .chain(self.pack_f16.iter())
+        .chain(self.qmv_p16.iter())
         .chain(self.qmvqr.iter())
         .chain(self.qmvqr5r2c.iter())
         .chain(self.qmvqr16.iter())
@@ -704,6 +710,7 @@ impl Pipelines {
         attn16: AttnSg16,
         attn16_pin: bool,
         row_tiles: bool,
+        qmv_p16: bool,
         coopmat: Option<u32>,
         coopmat_attn: bool,
         attn_rows: bool,
@@ -1816,6 +1823,39 @@ impl Pipelines {
             sum_splits: bp(include_bytes!(concat!(env!("OUT_DIR"), "/sum_splits.spv")), "sum_splits", 2, 16)?,
             quant_q8: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8.spv")), "quant_q8", 3, 16)?,
             quant_q8_256: bp(include_bytes!(concat!(env!("OUT_DIR"), "/quant_q8_256.spv")), "quant_q8_256", 3, 16)?,
+            pack_f16: if has_fp16 && qmv_p16 {
+                Some(bp(include_bytes!(concat!(env!("OUT_DIR"), "/pack_f16.spv")), "pack_f16", 3, 16)?)
+            } else {
+                None
+            },
+            qmv_p16: if has_fp16 && qmv_p16 {
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q4_k.spv")), "qmv_p16_q4_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q5_k.spv")), "qmv_p16_q5_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q6_k.spv")), "qmv_p16_q6_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q8_0.spv")), "qmv_p16_q8_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q2_k.spv")), "qmv_p16_q2_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q3_k.spv")), "qmv_p16_q3_k", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq4_nl.spv")), "qmv_p16_iq4_nl", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq4_xs.spv")), "qmv_p16_iq4_xs", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq3_s.spv")), "qmv_p16_iq3_s", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq3_xxs.spv")), "qmv_p16_iq3_xxs", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq2_xs.spv")), "qmv_p16_iq2_xs", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq2_s.spv")), "qmv_p16_iq2_s", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq2_xxs.spv")), "qmv_p16_iq2_xxs", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq1_s.spv")), "qmv_p16_iq1_s", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_iq1_m.spv")), "qmv_p16_iq1_m", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_nvfp4.spv")), "qmv_p16_nvfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_ptq1_0.spv")), "qmv_p16_ptq1_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q5_0.spv")), "qmv_p16_q5_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q4_0.spv")), "qmv_p16_q4_0", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q5_1.spv")), "qmv_p16_q5_1", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_mxfp4.spv")), "qmv_p16_mxfp4", 5, 32)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_p16_q2_0.spv")), "qmv_p16_q2_0", 5, 32)?,
+                ]
+            } else {
+                Vec::new()
+            },
             quant_swiglu_q8: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/quant_swiglu_q8.spv")),
                 "quant_swiglu_q8",

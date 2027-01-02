@@ -47,6 +47,9 @@ impl<'a> Recorder<'a> {
 
     pub fn qmv(&mut self, ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32) {
         check_matmul(ty, w, w_off, x, x_off, y, y_off, k, m, 1);
+        if self.qmv_p16(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
+            return;
+        }
         if self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, 1) {
             return;
         }
@@ -183,6 +186,35 @@ impl<'a> Recorder<'a> {
         Some(q_off)
     }
 
+    /// Pack `rows` activation rows of `k` floats into block-normalized fp16 pairs in `q8_scratch`
+    /// for experimental `qmv_p16` (cached under bit 30 of `k` so it never aliases `quantize_q8`).
+    pub(crate) fn pack_f16(&mut self, x: &Buffer, x_off: u64, k: u32, rows: u32) -> Option<u64> {
+        let pipe = self.ctx.pipelines.pack_f16.as_ref()?;
+        let n = rows as u64 * k as u64;
+        let bytes = (n * 2 + n / 2).next_multiple_of(256);
+        if !self.mmq || !x_off.is_multiple_of(4) || !k.is_multiple_of(32) || bytes > self.ctx.q8_scratch_bytes {
+            return None;
+        }
+        let key = (x.buf, x_off, k | (1u32 << 30), rows);
+        if let Some(q_off) = self.q8_cache_get(key) {
+            return Some(q_off);
+        }
+        if self.q8_cursor + bytes > self.ctx.q8_scratch_bytes {
+            self.barrier();
+            self.q8_restart();
+        }
+        let q_off = self.q8_cursor;
+        self.q8_cursor += bytes;
+        let n_blocks = off_u32(n / 32);
+        let pc = [off_u32(x_off / 4), off_u32(q_off / 8), off_u32((q_off + n * 2) / 16), n_blocks];
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(pipe, &[x.buf, q8, q8], bytemuck::cast_slice(&pc), n_blocks.div_ceil(32), 1, 1);
+        if self.defer_barriers {
+            self.barrier();
+        }
+        Some(q_off)
+    }
+
     /// Fused swiglu + int8 quantization of gate/up rows into the Q8 scratch. Output layout and
     /// cache key match `quantize_q8` on the swiglu output, registered under `act`'s key so a
     /// following `quantize_q8(act, ...)` hits the cache and skips re-quantizing. Returns None
@@ -288,7 +320,7 @@ impl<'a> Recorder<'a> {
         let (ty, k, m) = down;
         let int8 = match experts {
             Some(slice) => qmv_id_int8(ty, k, m, rows, k, slice).is_some(),
-            None => rows == 1 && qmv_takes_int8(ty, k, m),
+            None => rows == 1 && !self.ctx.qmv_p16 && qmv_takes_int8(ty, k, m),
         };
         if !int8
             || self
@@ -343,6 +375,70 @@ impl<'a> Recorder<'a> {
         );
         self.q8_cache = saved;
         self.q8_cache_put((x.buf, x_off, k, rows, q_off));
+    }
+
+    /// Experimental packed-fp16 matvec for 1..8 tokens (`qmv_p16.comp`, opt-in via `OCAK_QMV_P16=1`).
+    pub(crate) fn qmv_p16(
+        &mut self,
+        ty: WType,
+        w: &Buffer,
+        w_off: u64,
+        x: &Buffer,
+        x_off: u64,
+        y: &Buffer,
+        y_off: u64,
+        k: u32,
+        m: u32,
+        batch: u32,
+    ) -> bool {
+        if !self.ctx.qmv_p16 || self.row_tiles || batch == 0 || batch > 8 || self.ctx.pipelines.qmv_p16.is_empty() {
+            return false;
+        }
+        if !qmv_takes_int8(ty, k, m) || !w_off.is_multiple_of(4) {
+            return false;
+        }
+        let Some(qi) = qmmq_index(ty) else { return false };
+        let Some(q_off) = self.pack_f16(x, x_off, k, batch) else {
+            return false;
+        };
+        let rpw = if matches!(
+            ty,
+            WType::IQ1S
+                | WType::IQ1M
+                | WType::IQ2XS
+                | WType::IQ2XXS
+                | WType::IQ2S
+                | WType::IQ3XXS
+                | WType::IQ3S
+                | WType::IQ4NL
+                | WType::IQ4XS
+        ) {
+            16
+        } else {
+            4
+        };
+        let n = batch as u64 * k as u64;
+        let pc = [
+            off_u32(w_off),
+            off_u32(q_off / 16),
+            off_u32((q_off + n * 2) / 16),
+            off_u32(y_off),
+            k,
+            m,
+            ty.row_bytes(k),
+            batch,
+        ];
+        let q8 = self.ctx.q8_scratch;
+        self.dispatch_raw(
+            &self.ctx.pipelines.qmv_p16[qi],
+            &[w.buf, q8, q8, y.buf, self.ctx.iq_buf],
+            bytemuck::cast_slice(&pc),
+            m.div_ceil(rpw),
+            1,
+            1,
+        );
+        self.q8_cache_put((x.buf, x_off, k | (1u32 << 30), batch, q_off));
+        true
     }
 
     /// Integer-dot matvec for 1..8 tokens (decode / MTP verify): activations quantized to int8
@@ -591,6 +687,9 @@ impl<'a> Recorder<'a> {
         let gx = m.div_ceil(4);
         // Wide float matrices with few rows (Gemma 4 per_layer_model_proj, Inkling/Xing/Qwen4): one workgroup per row in chunks of 4.
         if batch < self.ctx.qmmt_min && self.try_qmv_wg(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
+            return;
+        }
+        if batch <= 8 && self.qmv_p16(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {
             return;
         }
         if batch <= self.max_matvec_rows(ty) && self.qmv_int8(ty, w, w_off, x, x_off, y, y_off, k, m, batch) {

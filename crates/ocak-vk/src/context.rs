@@ -64,6 +64,8 @@ pub struct VkContext {
     pub(crate) use_mmq_prefill: bool,
     /// Whether matvecs for several tokens take 4 rows per subgroup (`select::row_tiles`).
     pub(crate) row_tiles: bool,
+    /// Opt-in experimental packed-fp16 small-batch matvec (`OCAK_QMV_P16=1`, off by default).
+    pub(crate) qmv_p16: bool,
     /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
     pub(crate) qmmt_min: u32,
     /// AMD RDNA3 or later (`select::is_rdna3_plus`).
@@ -773,6 +775,7 @@ impl VkContext {
                 instance.get_physical_device_features2(phys, &mut avail2);
                 avail12.shader_float16 != 0
             };
+            let qmv_p16 = crate::select::qmv_p16(has_fp16);
             let coopmat_k = has_fp16
                 .then(|| crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name))
                 .flatten();
@@ -970,6 +973,7 @@ impl VkContext {
                 attn16,
                 attn16_pin,
                 row_tiles || cfg!(test),
+                qmv_p16,
                 coopmat_k,
                 coopmat_attn,
                 attn_rows,
@@ -1122,6 +1126,7 @@ impl VkContext {
                 coopmat,
                 use_mmq_prefill,
                 row_tiles,
+                qmv_p16,
                 qmmt_min,
                 rdna3_plus,
                 has_fp16,
