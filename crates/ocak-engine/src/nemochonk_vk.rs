@@ -747,6 +747,9 @@ pub struct NemoChonkVkExec {
     /// Prefill tail hidden collection (`forward_batch_collect_hiddens_tail`).
     collect_from: Option<usize>,
     collected: Vec<f32>,
+    /// The last chunk needs buffers to stream experts from the SSD that there is no memory for (see `run_in_pieces`).
+    no_prefill_bufs: bool,
+    noted_pieces: bool,
     /// Logits of the rows of a multi-slot step.
     row_logits: Vec<Vec<f32>>,
     /// `OCAK_NEMOCHONK_PROF=1`: per-token decode phase times, printed every 32 tokens.
@@ -1719,6 +1722,8 @@ impl NemoChonkVkExec {
             ver_hiddens: Vec::new(),
             collect_from: None,
             collected: Vec::new(),
+            no_prefill_bufs: false,
+            noted_pieces: false,
             row_logits: Vec::new(),
             prof: std::env::var("OCAK_NEMOCHONK_PROF").is_ok_and(|v| v != "0").then_some([0.0; 5]),
             stream,
@@ -1863,7 +1868,10 @@ impl NemoChonkVkExec {
         want_hidden: bool,
         argmax: bool,
     ) -> Result<Option<u32>, EngineError> {
-        let r = self.run_chunk_inner(tokens, pos0, want_logits, want_hidden, argmax);
+        let mut r = self.run_chunk_inner(tokens, pos0, want_logits, want_hidden, argmax);
+        if std::mem::take(&mut self.no_prefill_bufs) {
+            r = self.run_in_pieces(tokens, pos0, want_logits, want_hidden, argmax);
+        }
         if r.is_err() {
             // An expert gets its slot before it is read: after a failed read the slots may not hold what the tables say.
             for l1 in self.cpu_l1.iter_mut().flatten() {
@@ -1875,6 +1883,41 @@ impl NemoChonkVkExec {
             }
         }
         r
+    }
+
+    /// Runs a chunk that found no memory to stream the experts on the SSD in smaller pieces: one sub-batch needs one buffer
+    /// instead of two, and below `STREAM_MIN_BT` tokens experts are read one by one, as in decode. Slow, but it answers.
+    fn run_in_pieces(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let n = if tokens.len() > MAX_MOE_BT {
+            MAX_MOE_BT
+        } else {
+            STREAM_MIN_BT as usize - 1
+        };
+        if !std::mem::replace(&mut self.noted_pieces, true) {
+            eprintln!("ocak: too little free memory to read the experts of a long prompt ahead: it is read in small pieces, which is slow");
+        }
+        let from = self.collect_from.take();
+        let mut collected = Vec::new();
+        let mut best = None;
+        for (i, piece) in tokens.chunks(n).enumerate() {
+            let (off, last) = (i * n, i * n + piece.len() == tokens.len());
+            self.collect_from = from.filter(|&f| f < off + piece.len()).map(|f| f.max(off) - off);
+            let collects = self.collect_from.is_some();
+            best = self.run_chunk(piece, pos0 + off, want_logits && last, want_hidden && last, argmax && last)?;
+            if collects {
+                collected.append(&mut self.collected);
+            }
+        }
+        self.collect_from = from;
+        self.collected = collected;
+        Ok(best)
     }
 
     fn run_chunk_inner(
@@ -1945,6 +1988,7 @@ impl NemoChonkVkExec {
                 .disk_store
                 .as_ref()
                 .is_some_and(|ds| ds.is_split_backbone() || (force_sc_pf && ds.has_sidecar()));
+        let from_disk = !disk_layers.is_empty();
         let mut half_prefetcher: Option<HalfLayerPrefillPrefetcher> = if use_half_pf {
             self.disk_store
                 .as_ref()
@@ -1959,6 +2003,14 @@ impl NemoChonkVkExec {
         } else {
             None
         };
+        let tensors_fit = disk_prefetcher
+            .as_ref()
+            .is_some_and(|p| bt <= MAX_MOE_BT as u32 || p.is_double_buffered());
+        if from_disk && half_prefetcher.is_none() && !tensors_fit && self.stream.is_none() {
+            // Nothing was computed yet: `run_chunk` starts over with smaller pieces.
+            self.no_prefill_bufs = true;
+            return Ok(None);
+        }
         let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
 

@@ -29,6 +29,15 @@ impl Rng {
     }
 }
 
+/// The larger error. `f32::max` skips NaN, and an output of nothing else would look perfect.
+fn worse(max: f32, err: f32) -> f32 {
+    if err.is_nan() {
+        f32::INFINITY
+    } else {
+        max.max(err)
+    }
+}
+
 fn signs(width: usize) -> Vec<f32> {
     (0..width).map(|i| if (i * 7 + i / 3) % 5 < 2 { -1.0 } else { 1.0 }).collect()
 }
@@ -460,7 +469,7 @@ fn nanbeige_looped_cpu_and_vk_match() {
             }
             let va = vk_pt.logits().to_vec();
             let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
-            let err_pt = a.iter().zip(&va).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            let err_pt = a.iter().zip(&va).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
             assert!(
                 err_pt < 0.05 * scale,
                 "nanbeige VK per-token vs CPU err={err_pt} scale={scale} (skip={skip})"
@@ -479,8 +488,8 @@ fn nanbeige_looped_cpu_and_vk_match() {
                 )
                 .unwrap();
             let vb = vk_bt.logits().to_vec();
-            let err_bt = a.iter().zip(&vb).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-            let err_vk = va.iter().zip(&vb).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            let err_bt = a.iter().zip(&vb).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
+            let err_vk = va.iter().zip(&vb).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
             assert!(
                 err_bt < 0.05 * scale,
                 "nanbeige VK batched vs CPU err={err_bt} scale={scale} (skip={skip})"
@@ -494,7 +503,7 @@ fn nanbeige_looped_cpu_and_vk_match() {
         let _ = std::fs::remove_file(&path);
         results.push(a);
     }
-    let diff = results[0].iter().zip(&results[1]).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    let diff = results[0].iter().zip(&results[1]).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
     assert!(diff > 1e-3, "inter-loop norm had no effect (diff={diff})");
 }
 
@@ -790,7 +799,7 @@ fn olmo2_cpu_vk_and_hip_match() {
     let a = logits_per_token(&mut cpu_pt);
     let b = logits_batched(&mut cpu_bt);
     assert!(a.iter().all(|v| v.is_finite()));
-    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
     assert!(err_cpu < 1e-5, "olmo2 CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("olmo2", &g, &cfg, &a, 0);
@@ -893,7 +902,7 @@ fn mellum_and_smollm3_cpu_and_vk_match() {
         let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
         let b = logits_batched(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
         assert!(a.iter().all(|v| v.is_finite()));
-        let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let err = a.iter().zip(&b).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
         assert!(err < 1e-5, "{arch} CPU batched != per-token (err={err})");
         verify_vk_and_hip(arch, &g, &cfg, &a, 0);
         let _ = std::fs::remove_file(&path);
@@ -969,7 +978,7 @@ fn gemma2_cpu_vk_and_hip_match() {
     let a = logits_per_token(&mut cpu_pt);
     let b = logits_batched(&mut cpu_bt);
     assert!(a.iter().all(|v| v.is_finite()));
-    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    let err_cpu = a.iter().zip(&b).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
     assert!(err_cpu < 1e-5, "gemma2 CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("gemma2", &g, &cfg, &a, 0);
@@ -2037,7 +2046,7 @@ fn sparse_attention_matches(indexer: (usize, usize)) {
     // does not compare the best token.
     let error = |a: &[f32], b: &[f32]| {
         let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
-        a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / peak
+        a.iter().zip(b).fold(0f32, |m, (x, y)| worse(m, (x - y).abs())) / peak
     };
     let close = |what: &str, a: &[f32], b: &[f32]| {
         let err = error(a, b);
@@ -3115,7 +3124,7 @@ fn granite_scales_match_scaled_weights() {
         let want = logits_per_token(&mut CpuExec::new(gw, cw, 4).unwrap());
         let a = logits_per_token(&mut CpuExec::new(g.clone(), cfg.clone(), 4).unwrap());
         let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
         assert!(
             err < 1e-3 * size,
             "granite metadata != scaled weights (moe={moe}, err={err}, size={size})"
@@ -3229,7 +3238,7 @@ fn granite_hybrid_cpu_and_vk_match() {
         let want = logits_per_token(&mut NemotronHCpuExec::new(open(true), 256).unwrap());
         let a = logits_per_token(&mut NemotronHCpuExec::new(g.clone(), 256).unwrap());
         let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        let err = want.iter().zip(&a).fold(0f32, |m, (x, y)| worse(m, (x - y).abs()));
         assert!(
             err < 1e-3 * size,
             "granite hybrid metadata != scaled weights (moe={moe}, err={err}, size={size})"
