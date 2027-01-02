@@ -1204,6 +1204,10 @@ impl VkExec {
                             );
                             rec.barrier();
                         }
+                        if last_ffn == LastFfn::Skip && li + 1 == layer_list.len() && !c.spec().batched_decode {
+                            // Nothing reads this chunk's output past the keys of its last layer.
+                            continue;
+                        }
                         let causal_layer = self.cfg.both_ways == BothWays::FullLayers && *sliding_window > 0;
                         if causal_layer {
                             rec.set_attn_vis_end(0);
@@ -1490,7 +1494,7 @@ impl VkExec {
                     rec.barrier();
                 }
             }
-            let model_last = ends_model && li + 1 == layer_list.len();
+            let model_last = (ends_model || last_ffn == LastFfn::Skip) && li + 1 == layer_list.len();
             // The per-layer embedding branch needs the full residual stream of every row.
             let last_ffn = if model_last && !c.spec().batched_decode {
                 last_ffn
@@ -1498,7 +1502,7 @@ impl VkExec {
                 LastFfn::All
             };
             if last_ffn == LastFfn::Skip {
-                // Nothing reads this chunk's output past the last layer's attention block.
+                // Nothing reads this chunk's output past the last layer's mixer, which had to update its state.
                 continue;
             }
             // LastRow: only the final row goes through the FFN (written to row 0 of xn / o).
