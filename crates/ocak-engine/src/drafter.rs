@@ -90,7 +90,7 @@ pub(crate) fn supported(cfg: &ModelConfig, backend: BackendKind) -> bool {
 #[cfg(any(feature = "vulkan", test))]
 pub(crate) fn known_for(arch: &str, n_embd: usize, n_layer: usize) -> Option<(&'static str, &'static str)> {
     match (arch, n_embd, n_layer) {
-        ("muse-glimmer", 6656, 52) => Some(("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "meta-models/Muse-Glimmer-1.5-30B-GGUF")),
+        ("muse-glimmer", 6656, 52) => Some(("dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf", "unsloth/Muse-Glimmer-1.5-30B-GGUF")),
         ("lfm3", 2048, 24) => Some(("LFM3-1.7B-DFlash2-Q4_0.gguf", "LiquidAI/LFM3-1.7B-DFlash2-GGUF")),
         _ => None,
     }

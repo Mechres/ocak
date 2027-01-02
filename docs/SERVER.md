@@ -297,7 +297,8 @@ For all clients:
   that `ocakd` does not serve itself can only connect when `--host` is not a loopback address; set an API key then.
 - **Speed**: on an RX 6700 XT with a Ryzen 5 5600 a second of conversation takes 0.2 to 0.3 s, and the first sound comes about 1.7 s after the
   model decided to speak. The voice runs on the CPU (0.65 s for a second of sound, `fast` 0.4 s). With a picture a second takes 0.5 to 0.7 s. With the audio encoder on the CPU it does
-  not keep up. When more than a minute of sound is waiting, the conversation ends with `too_slow`.
+  not keep up. When more than a minute of sound is waiting, the conversation ends with `too_slow`. Keep the graphics card free for it: on Windows
+  Ocak cannot see how much VRAM other programs use, and with 1.3 GB of 16 taken by them, pictures were encoded on the CPU (about 2.3 s instead of 0.3).
 - **Memory**: up to 16384 tokens of context, about 15 minutes, or 4 with the camera; then the oldest part is forgotten, which takes up to 3 s.
 - **Together with other requests**: chats with the same model go on at the same time. A request for another model ends the conversation
   (`model_unloaded`).

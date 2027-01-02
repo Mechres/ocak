@@ -84,7 +84,7 @@ fn is_speech_file(path: &Path) -> bool {
     let name = |p: Option<&std::ffi::OsStr>| p.and_then(|n| n.to_str()).unwrap_or("").to_string();
     let file = name(path.file_name());
     match name(path.parent().and_then(|d| d.file_name())).as_str() {
-        "tts" => file.contains("-tts-"),
+        "tts" => file.contains("-tts-") || file.contains("-projector-"),
         "token2wav-gguf" => {
             ["encoder", "flow_matching", "flow_extra", "causal_hift", "prompt_cache"].contains(&file.trim_end_matches(".gguf"))
         }
@@ -178,6 +178,7 @@ mod tests {
     fn only_the_voice_is_hidden_in_its_folders() {
         for voice in [
             "m/tts/MiniCPM-o-5_5-tts-F16.gguf",
+            "m/tts/MiniCPM-o-5_5-projector-F16.gguf",
             "m/token2wav-gguf/encoder.gguf",
             "m/token2wav-gguf/causal_hift.gguf",
         ] {

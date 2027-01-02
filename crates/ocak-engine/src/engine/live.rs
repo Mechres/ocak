@@ -389,7 +389,12 @@ impl NativeEngine {
         });
         let table = Table::open(self)?;
         let rec_slot = match self.cfg.is_hybrid {
-            true => Some(self.acquire_rec_slot()?.ok_or(EngineError::SlotsBusy)?),
+            // One more sequence state, which is always new memory on the card.
+            true => Some(self.acquire_rec_slot()?.ok_or_else(|| {
+                EngineError::Backend(
+                    "not enough free GPU memory for a live conversation; close other programs that use the graphics card".into(),
+                )
+            })?),
             false => None,
         };
         let control = |t: &u32| {
