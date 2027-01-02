@@ -504,12 +504,16 @@ impl DeltaMlaVkExec {
         }
 
         // amdgpu's figures on an AMD GPU, else the driver's memory budget (the heap size when it has none).
+        // On UMA (APU / integrated GPU), budget unified RAM once as `free_vram` and set `free_host = 0` so experts
+        // aren't double-counted or cached RAM->RAM.
+        let uma = crate::gpu_mem::is_uma(&ctx);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let free_vram = match &tel {
+            Some(t) if t.is_apu() => t.effective_free_bytes(),
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_host = crate::gpu_mem::free_host_visible(&ctx);
+        let free_host = if uma { 0 } else { crate::gpu_mem::free_host_visible(&ctx) };
         let reserve = (env("OCAK_VRAM_RESERVE_MB").unwrap_or(768) as u64) << 20;
         let bytes: Vec<u64> = experts.iter().map(|(_, t)| t.iter().map(|t| t.n_bytes).sum()).collect();
         let largest = experts.iter().flat_map(|(_, t)| t.iter().map(|t| t.n_bytes)).max().unwrap_or(0);

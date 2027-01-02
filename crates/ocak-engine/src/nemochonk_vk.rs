@@ -881,8 +881,10 @@ impl NemoChonkVkExec {
             })
             .collect();
 
+        let uma = crate::gpu_mem::is_uma(&ctx);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let free_vram_pre_scratch = match &tel {
+            Some(t) if t.is_apu() => t.effective_free_bytes(),
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
@@ -1070,10 +1072,11 @@ impl NemoChonkVkExec {
         // Re-query exact remaining VRAM after `VkScratch` allocation for MoE experts & caches.
         let tel_after = crate::gpu_mem::amd_telemetry(&ctx);
         let free_vram = match &tel_after {
+            Some(t) if t.is_apu() => t.effective_free_bytes(),
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
+        let free_gtt = if uma { 0 } else { crate::gpu_mem::free_gtt(&ctx) };
         let gtt_reserve = crate::gpu_mem::host_reserve(768); // keep GTT headroom for command submission & staging
         let moe_list_chunk_bytes = ((cfg.n_expert + cfg.n_expert * moe_pb) * 4) as u64;
         let exp_budget = free_vram
@@ -4152,6 +4155,7 @@ impl NemoChonkVkExec {
             .sum();
         let tel = crate::gpu_mem::amd_telemetry(&self.ctx);
         let free_vram = match &tel {
+            Some(t) if t.is_apu() => t.effective_free_bytes(),
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&self.ctx).unwrap_or(0),
         };

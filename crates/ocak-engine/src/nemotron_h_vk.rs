@@ -356,12 +356,16 @@ impl NemotronHVkExec {
             .map(|t| t.n_bytes)
             .sum();
         // amdgpu's figures on an AMD GPU, else the driver's memory budget (the heap size when it has none).
+        // On UMA (APU / integrated GPU), VRAM and GTT are the same physical RAM: budget once from effective free RAM
+        // and leave gtt_left = 0 so unified memory is never double-counted or copied into a RAM->RAM ExpertCache.
+        let uma = crate::gpu_mem::is_uma(&ctx);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let free_vram = match &tel {
+            Some(t) if t.is_apu() => t.effective_free_bytes(),
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_gtt = crate::gpu_mem::free_gtt(&ctx);
+        let free_gtt = if uma { 0 } else { crate::gpu_mem::free_gtt(&ctx) };
         let reserve = (env_usize("OCAK_VRAM_RESERVE_MB").unwrap_or(1024) as u64) << 20;
         let mut vram_left = free_vram.saturating_sub(reserve).saturating_sub(trunk);
         let mut gtt_left = free_gtt.saturating_sub(crate::gpu_mem::host_reserve(1536));

@@ -282,19 +282,20 @@ pub fn amd_apu_selected() -> bool {
     selected_gpu().is_some_and(|d| !d.discrete && d.vendor_id == 0x1002)
 }
 
-/// On AMD APUs with at most 16 GiB of RAM or GPUs with at most 4 GiB of VRAM: `hk8v4` instead of `q8` as the default
-/// KV layout (22 % smaller). The 4-bit-key layouts are smaller still, but break small models with outlier-heavy keys,
-/// the ones such machines run: Qwen3-1.7B has a KL of 0.5 against `q8` with `hq4` and 0.02 with `hk8v4`. Call before
-/// any Vulkan context exists.
+/// On integrated GPUs (AMD APUs or Intel iGPUs) with at most 16 GiB of RAM, or discrete GPUs with at most 4 GiB of
+/// VRAM: `hk8v4` instead of `q8` as the default KV layout (22 % smaller). The 4-bit-key layouts are smaller still, but
+/// break small models with outlier-heavy keys, the ones such machines run: Qwen3-1.7B has a KL of 0.5 against `q8` with
+/// `hq4` and 0.02 with `hk8v4`. Call before any Vulkan context exists.
 pub fn configure_apu_defaults() {
     #[cfg(feature = "vulkan")]
     {
         let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
-        if ram > 0 && ram <= (16u64 << 30) && amd_apu_selected() {
+        let sel = selected_gpu();
+        if ram > 0 && ram <= (16u64 << 30) && sel.as_ref().is_some_and(|d| !d.discrete) {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
             return;
         }
-        let low_vram = selected_gpu().is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
+        let low_vram = sel.is_some_and(|d| d.discrete && d.vram_bytes > 0 && d.vram_bytes <= (4u64 << 30));
         if low_vram {
             ocak_vk::set_default_kv_mode(ocak_vk::KvMode::HK8V4);
         }

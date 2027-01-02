@@ -1434,16 +1434,18 @@ impl Qwen4VkExec {
         // routed experts, so more drafts cost more than they win (see docs/DESIGN-qwen4exp.md).
         let mtp_file = mtp_file(&g).filter(|m| is_last && cpu.load_mtp(m).is_some());
         // Growth: the KV and indexer caches start at `cap` tokens (not `max_ctx`) and are reallocated when a request reaches
-        // further (`grow`); see docs/DESIGN-kv-grow.md. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before,
-        // OCAK_QWEN4_CAP0 sets the first capacity (tests use a small one to force tier crossings).
-        let grow_off = std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
+        // further (`grow`); see docs/DESIGN-kv-grow.md. On APUs, start at 4096 tokens instead of allocating `max_ctx` up front
+        // so normal chats do not reserve gigabytes of unified RAM. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before.
+        let is_apu_early = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
+        let grow_off = std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0");
+        let default_cap0 = if is_apu_early { 4096 } else { 16384 };
         let cap = if grow_off {
             max_ctx
         } else {
             std::env::var("OCAK_QWEN4_CAP0")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(16384)
+                .unwrap_or(default_cap0)
                 .clamp(256, max_ctx.max(256))
                 .min(max_ctx)
         };
@@ -2654,6 +2656,7 @@ impl Qwen4VkExec {
         }
         // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
         let free_now = match crate::gpu_mem::amd_telemetry(&self.ctx) {
+            Some(t) if t.is_apu() => Some(t.effective_free_bytes()),
             Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
             None => dgpu_free(&self.ctx),
         };
