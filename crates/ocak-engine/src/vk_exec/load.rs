@@ -1639,6 +1639,12 @@ impl VkExec {
             mask_lora,
             drafting: false,
             draft_len: Default::default(),
+            self_spec: if whole {
+                crate::self_spec::SelfSpec::from_env(&cfg, false)
+            } else {
+                None
+            },
+            self_spec_active: false,
             media_audio: false,
             rope_delta: 0,
             pending_image: None,

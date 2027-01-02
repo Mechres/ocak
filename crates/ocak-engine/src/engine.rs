@@ -476,11 +476,15 @@ impl NativeEngine {
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
         let self_drafts = match opts.backend {
-            BackendKind::Vulkan if split.is_none() => crate::vk_exec::mask_drafts(&cfg),
+            BackendKind::Vulkan if split.is_none() => crate::vk_exec::mask_drafts(&cfg).max(crate::self_spec::draft_count(&cfg, false)),
+            BackendKind::CpuAvx2 => crate::self_spec::draft_count(&cfg, true),
             _ => 0,
         };
         #[cfg(not(feature = "vulkan"))]
-        let self_drafts = 0usize;
+        let self_drafts = match opts.backend {
+            BackendKind::CpuAvx2 => crate::self_spec::draft_count(&cfg, true),
+            _ => 0,
+        };
         let mut draft_cap = draft_cap;
         crate::exec::set_max_verify(if draft.is_some() {
             draft_cap + 1

@@ -266,6 +266,10 @@ pub struct CpuExec {
     rope_delta: i64,
     /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
     media_audio: bool,
+    /// Opt-in zero-extra-RAM lossless self-speculative config (`OCAK_SELF_SPEC`).
+    self_spec: Option<crate::self_spec::SelfSpec>,
+    /// True only while executing an approximate self-speculative draft step.
+    self_spec_active: bool,
 }
 
 /// Input rotation of a PrismML Hadamard-rotated weight: `H * (signs * x)` over blocks of `block_size`, for every
@@ -636,6 +640,8 @@ impl CpuExec {
             pending_image: None,
             rope_delta: 0,
             media_audio: false,
+            self_spec: crate::self_spec::SelfSpec::from_env(&cfg, true),
+            self_spec_active: false,
             layers,
             embd,
             output,
@@ -867,7 +873,11 @@ impl CpuExec {
         let mut streams = Vec::new();
         let mut route = [0f32; 6];
 
+        let active_spec = self.self_spec_active.then(|| self.self_spec.as_ref()).flatten();
         for li in layers {
+            if active_spec.is_some_and(|s| s.should_skip_layer(li)) {
+                continue;
+            }
             if let (Some((m, first)), Some([(w, b), _])) = (c.two_streams(li), &self.layers[li].routers) {
                 if first {
                     streams = [&x[..], &x[..]].concat();
@@ -996,6 +1006,7 @@ impl CpuExec {
                     }
                     sc.attn.resize(q_dim, 0.0);
                     let attn = &mut sc.attn[..q_dim];
+                    let eff_sw = active_spec.map_or(*sliding_window, |s| s.draft_sliding_window(*sliding_window, pos));
                     self.kv.attention(
                         q,
                         off,
@@ -1006,7 +1017,7 @@ impl CpuExec {
                         hd,
                         pos,
                         vis_end,
-                        *sliding_window,
+                        eff_sw,
                         c.attn_softcap,
                         attn_sinks.as_deref(),
                     );
@@ -1136,6 +1147,9 @@ impl CpuExec {
             } else {
                 ops::add(&mut x, &sc.o);
             }
+            if active_spec.is_some_and(|s| s.should_skip_ffn(li)) {
+                continue;
+            }
             if c.pre_norms {
                 ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut sc.xn, c.eps);
             } else {
@@ -1147,6 +1161,70 @@ impl CpuExec {
                 } else {
                     self.moe_ffn(li, router, &m, &sc.xn, &mut sc.o);
                 }
+            } else if active_spec.is_some_and(|s| s.kind == crate::self_spec::SelfSpecKind::Teal)
+                && !c.act_gelu
+                && !c.gelu_erf
+                && self.cfg.hadamard.is_none()
+            {
+                // TEAL / CATS dynamic FFN neuron skipping: evaluate gate, compute silu(gate),
+                // and skip W_up rows whose |silu(gate[i])| < alpha * mean_abs.
+                let alpha = active_spec.unwrap().teal_alpha;
+                self.mv(&self.layers[li].gate, &sc.xn, &mut sc.gate_ff);
+                let mut sum_abs = 0.0f32;
+                for g in &mut sc.gate_ff {
+                    let s = *g / (1.0 + (-*g).exp());
+                    *g = s;
+                    sum_abs += s.abs();
+                }
+                let tau = alpha * (sum_abs / sc.gate_ff.len().max(1) as f32);
+                let up_ti = &self.layers[li].up;
+                let up_w = self.g.tensor_data(up_ti);
+                let rb = up_ti.row_bytes();
+                let n_ff = sc.gate_ff.len();
+                sc.act_ff.fill(0.0);
+                let q8_ok = ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(up_ti.ty) && c.n_embd.is_multiple_of(32);
+                #[derive(Copy, Clone)]
+                struct SyncMut(*mut f32);
+                impl SyncMut {
+                    #[inline(always)]
+                    fn ptr(self) -> *mut f32 {
+                        self.0
+                    }
+                }
+                unsafe impl Sync for SyncMut {}
+                unsafe impl Send for SyncMut {}
+                let act_ptr = SyncMut(sc.act_ff.as_mut_ptr());
+                let gate_sl = &sc.gate_ff[..n_ff];
+                let chunk = 64usize;
+                let n_chunks = n_ff.div_ceil(chunk);
+                if q8_ok {
+                    ocak_cpu::q8::with_quantized(&sc.xn[..c.n_embd], |a| {
+                        ocak_cpu::pool::parallel_for(n_chunks, |ci| {
+                            let r0 = ci * chunk;
+                            let r1 = (r0 + chunk).min(n_ff);
+                            for r in r0..r1 {
+                                let g = gate_sl[r];
+                                if g.abs() >= tau {
+                                    let u = ocak_cpu::q8::row_dot_q8(up_ti.ty, &up_w[r * rb..(r + 1) * rb], a);
+                                    unsafe { *act_ptr.ptr().add(r) = g * u };
+                                }
+                            }
+                        });
+                    });
+                } else {
+                    ocak_cpu::pool::parallel_for(n_chunks, |ci| {
+                        let r0 = ci * chunk;
+                        let r1 = (r0 + chunk).min(n_ff);
+                        for r in r0..r1 {
+                            let g = gate_sl[r];
+                            if g.abs() >= tau {
+                                let u = ocak_cpu::row_dot(up_ti.ty, &up_w[r * rb..(r + 1) * rb], &sc.xn[..c.n_embd]);
+                                unsafe { *act_ptr.ptr().add(r) = g * u };
+                            }
+                        }
+                    });
+                }
+                self.mv(&self.layers[li].down, &sc.act_ff, &mut sc.o);
             } else {
                 mvh_multi(
                     &self.g,
@@ -2378,6 +2456,57 @@ impl Executor for CpuExec {
             .collect();
         let hs = h_all.chunks_exact(self.cfg.n_embd).map(|r| r.to_vec()).collect();
         Ok(Some((idx, hs)))
+    }
+
+    fn self_drafts(&self) -> usize {
+        self.self_spec
+            .as_ref()
+            .map_or(0, |s| s.n_drafts)
+            .min(max_verify().saturating_sub(1))
+    }
+
+    fn self_draft_reach(&self) -> usize {
+        self.self_drafts()
+    }
+
+    fn self_draft(&mut self, token: u32, pos: usize, n: usize, page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
+        let Some(spec) = self.self_spec.clone() else {
+            return Ok(Vec::new());
+        };
+        if !spec.active_at(pos) {
+            return Ok(Vec::new());
+        }
+        let room = (page_table.len() * ocak_kv::PAGE_TOKENS).saturating_sub(pos + 1);
+        let nd = n.min(spec.n_drafts).min(room);
+        if nd == 0 {
+            return Ok(Vec::new());
+        }
+        self.self_spec_active = true;
+        let mut drafts = Vec::with_capacity(nd);
+        let mut cur = token;
+        let res = (|| -> Result<(), EngineError> {
+            for j in 0..nd {
+                self.forward(
+                    cur,
+                    pos + j,
+                    page_table,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                )?;
+                let next = crate::sampler::argmax_f32(&self.logits);
+                if self.logits[next as usize].is_nan() {
+                    break;
+                }
+                drafts.push(next);
+                cur = next;
+            }
+            Ok(())
+        })();
+        self.self_spec_active = false;
+        res?;
+        Ok(drafts)
     }
 
     fn snapshot_recurrent(&mut self) -> Result<(), EngineError> {

@@ -467,6 +467,10 @@ pub struct VkExec {
     mask_lora: Option<MaskLora>,
     drafting: bool,
     draft_len: crate::draft_gate::DraftLength,
+    /// Opt-in zero-extra-RAM lossless self-speculative config (`OCAK_SELF_SPEC`).
+    self_spec: Option<crate::self_spec::SelfSpec>,
+    /// True only while recording an approximate self-speculative draft step.
+    self_spec_active: bool,
     /// The image batches being prefilled are audio (causal; see `Executor::set_media_audio`).
     media_audio: bool,
     /// Set while an image batch is recorded: `x` already holds the embeddings, RoPE uses `img_pos_buf`.
@@ -918,7 +922,9 @@ impl Executor for VkExec {
     }
 
     fn self_drafts(&self) -> usize {
-        mask_drafts(&self.cfg).min(max_verify() - 1)
+        let mask = mask_drafts(&self.cfg);
+        let spec = self.self_spec.as_ref().map_or(0, |s| s.n_drafts);
+        mask.max(spec).min(max_verify().saturating_sub(1))
     }
 
     fn self_draft_reach(&self) -> usize {
@@ -926,25 +932,69 @@ impl Executor for VkExec {
     }
 
     fn self_draft(&mut self, token: u32, pos: usize, n: usize, page_table: &[u32]) -> Result<Vec<u32>, EngineError> {
-        let Some(m) = self.cfg.mask_drafts else {
+        if let Some(m) = self.cfg.mask_drafts {
+            let room = (page_table.len() * ocak_kv::PAGE_TOKENS).saturating_sub(pos + 1);
+            let n = n.min(room);
+            let n = env_usize("OCAK_SELF_DRAFTS").map_or_else(|| self.draft_len.next(pos, n), |fixed| fixed.min(n));
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            // One step of diffusion: the known token and a mask for every token wanted, all of which see each other.
+            let block = n + 1;
+            let mut tokens = vec![m.mask_token; block];
+            tokens[0] = token;
+            // What this writes to the KV cache is overwritten by the verification.
+            (self.image_vis_end, self.drafting) = ((pos + block) as u32, true);
+            let r = self.forward_verify_argmax(&tokens, pos, page_table);
+            (self.image_vis_end, self.drafting) = (0, false);
+            let ids = r?.map_or(Vec::new(), |(ids, _)| ids);
+            return Ok(ids.into_iter().skip(1).collect());
+        }
+        let Some(spec) = self.self_spec.clone() else {
             return Ok(Vec::new());
         };
-        let room = (page_table.len() * ocak_kv::PAGE_TOKENS).saturating_sub(pos + 1);
-        let n = n.min(room);
-        let n = env_usize("OCAK_SELF_DRAFTS").map_or_else(|| self.draft_len.next(pos, n), |fixed| fixed.min(n));
-        if n == 0 {
+        if !spec.active_at(pos) {
             return Ok(Vec::new());
         }
-        // One step of diffusion: the known token and a mask for every token wanted, all of which see each other.
-        let block = n + 1;
-        let mut tokens = vec![m.mask_token; block];
-        tokens[0] = token;
-        // What this writes to the KV cache is overwritten by the verification.
-        (self.image_vis_end, self.drafting) = ((pos + block) as u32, true);
-        let r = self.forward_verify_argmax(&tokens, pos, page_table);
-        (self.image_vis_end, self.drafting) = (0, false);
-        let ids = r?.map_or(Vec::new(), |(ids, _)| ids);
-        Ok(ids.into_iter().skip(1).collect())
+        let room = (page_table.len() * ocak_kv::PAGE_TOKENS).saturating_sub(pos + 1);
+        let nd = n.min(spec.n_drafts).min(room);
+        if nd == 0 {
+            return Ok(Vec::new());
+        }
+        self.step_ahead = None;
+        self.step_last = None;
+        self.self_spec_active = true;
+        let mut drafts = Vec::with_capacity(nd);
+        let mut cur = token;
+        let res = (|| -> Result<(), EngineError> {
+            for j in 0..nd {
+                let Some(next) = self.forward_inner(
+                    Some(cur),
+                    None,
+                    pos + j,
+                    page_table,
+                    Out {
+                        logits: true,
+                        hidden: false,
+                    },
+                    true,
+                )?
+                else {
+                    break;
+                };
+                if next == crate::exec::NO_TOKEN {
+                    break;
+                }
+                drafts.push(next);
+                cur = next;
+            }
+            Ok(())
+        })();
+        self.self_spec_active = false;
+        self.step_ahead = None;
+        self.step_last = None;
+        res?;
+        Ok(drafts)
     }
 
     fn denoise(&mut self, step: &CanvasStep, page_table: &[u32]) -> Result<CanvasGuess, EngineError> {

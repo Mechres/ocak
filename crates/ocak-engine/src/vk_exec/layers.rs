@@ -295,6 +295,38 @@ impl VkExec {
         let l = &self.layers[li];
         let ne = c.n_embd as u32;
         let row = |b: usize| (b * c.n_embd) as u64;
+        let skip_ffn = self.self_spec_active && rows == 1 && !multi && self.self_spec.as_ref().is_some_and(|s| s.should_skip_ffn(li));
+        let next_li = if self.self_spec_active && rows == 1 && !multi {
+            self.self_spec.as_ref().and_then(|s| s.next_active_layer(li, self.span.end))
+        } else if li + 1 < self.span.end {
+            Some(li + 1)
+        } else {
+            None
+        };
+        if skip_ffn {
+            if let Some(pan) = &l.post_attn_norm {
+                rec.rms_norm(&self.o, 0, pan, 0, &self.o, 0, ne, c.post_eps);
+                rec.barrier();
+            }
+            if let Some(off) = deepstack_off {
+                rec.add(&self.o, 0, &self.ds_buf, off, ne);
+                rec.barrier();
+            }
+            if let Some(nli) = next_li {
+                add_pre_norm(rec, c, &self.x, 0, &self.o, 0, &self.layers[nli].attn_norm, &self.xn, 0, ne, 1);
+            } else {
+                match last {
+                    LastLayer::Norm(dst) => {
+                        rec.add_rms_norm(&self.x, 0, &self.o, 0, &self.out_norm, 0, dst, 0, ne, c.eps);
+                    }
+                    LastLayer::Add => {
+                        rec.add(&self.x, 0, &self.o, 0, ne);
+                    }
+                }
+            }
+            rec.barrier();
+            return Ok(());
+        }
         if let Some(pan) = &l.post_attn_norm {
             for b in 0..rows {
                 rec.rms_norm(&self.o, row(b), pan, 0, &self.o, row(b), ne, c.post_eps);
@@ -347,7 +379,7 @@ impl VkExec {
             for b in 0..rows {
                 pre_norm(rec, c, &self.x, row(b), &self.layers[li + 1].attn_norm, &self.xn, row(b), ne, 1);
             }
-        } else if li + 1 < self.span.end {
+        } else if let Some(nli) = next_li {
             for b in 0..rows {
                 add_pre_norm(
                     rec,
@@ -356,7 +388,7 @@ impl VkExec {
                     row(b),
                     &self.o,
                     row(b),
-                    &self.layers[li + 1].attn_norm,
+                    &self.layers[nli].attn_norm,
                     &self.xn,
                     row(b),
                     ne,
@@ -504,6 +536,7 @@ impl VkExec {
         let reads = self.step_reads(out, gpu_argmax);
         // Steps that follow one another: the GPU runs one while the next is recorded, all but the token's embedding.
         let ahead_ok = step_ahead_on()
+            && !self.self_spec_active
             && token.is_some()
             && out.logits
             && image.is_none()
@@ -661,8 +694,12 @@ impl VkExec {
         let ne = c.n_embd as u32;
         let n_ds = image.map_or(0, |(_, ds)| ds.len() / c.n_embd.max(1));
         let span = self.span.clone();
+        let active_spec = self.self_spec_active.then(|| self.self_spec.as_ref()).flatten();
         if !span.is_empty() {
-            pre_norm(rec, c, &self.x, 0, &self.layers[span.start].attn_norm, &self.xn, 0, ne, 1);
+            let first_li = active_spec
+                .and_then(|s| (span.start..span.end).find(|&j| !s.should_skip_layer(j)))
+                .unwrap_or(span.start);
+            pre_norm(rec, c, &self.x, 0, &self.layers[first_li].attn_norm, &self.xn, 0, ne, 1);
             rec.barrier();
         }
 
@@ -679,6 +716,9 @@ impl VkExec {
         let mut last_split = None;
         let taps = self.step_taps();
         for (li, l) in self.layers.iter().enumerate().take(span.end).skip(span.start) {
+            if active_spec.is_some_and(|s| s.should_skip_layer(li)) {
+                continue;
+            }
             // Later on, submit again whenever the GPU has run out of work before the recording is done: many small layers
             // (Bienenelfe's 50: 200 -> 230 tok/s). Where the GPU is still busy, another submit only costs time (about 1%).
             let dry = |rec: &Recorder<'_>, at: usize| li >= at + 4 && rec.can_split() && !rec.split_running().unwrap_or(true);
@@ -811,6 +851,7 @@ impl VkExec {
                         c.head_dim as u32,
                     );
                     rec.barrier();
+                    let eff_sw = active_spec.map_or(*sliding_window, |s| s.draft_sliding_window(*sliding_window as usize, pos) as u32);
                     rec.set_attn_sinks(attn_sinks.as_ref());
                     rec.attention_swa(
                         &self.q,
@@ -825,7 +866,7 @@ impl VkExec {
                         *n_head_kv,
                         c.head_dim as u32,
                         pos as u32,
-                        *sliding_window,
+                        eff_sw,
                     );
                     rec.set_attn_sinks(None);
                     rec.barrier();

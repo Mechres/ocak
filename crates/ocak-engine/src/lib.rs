@@ -59,6 +59,7 @@ pub mod rba_kv;
 pub mod rba_nvme;
 mod safetensors;
 pub mod sampler;
+pub(crate) mod self_spec;
 #[cfg(feature = "vulkan")]
 mod seq_store;
 mod source;
