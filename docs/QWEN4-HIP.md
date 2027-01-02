@@ -1392,26 +1392,48 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   parity `PARITY OK` for default and env 4; fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9;
   `ocak-engine` 287/55.
 
+### `e377130` Reclaim leftover VRAM into expert cache
+
+- After final layer placement, the unused `vram_budget` below the placed layer bytes (1 MiB aligned)
+  is added to the expert cache budget when `OCAK_QWEN4_EXPERT_CACHE_MB` and
+  `OCAK_QWEN4_VRAM_EXPERTS_MB` overrides are unset. Placement keeps the same VRAM layers and reserve.
+- **Measured (graphed default 2 drafts / 0.65, event profile)**:
+  - 512/128 IQ4: placement 13/27 VRAM/GTT unchanged; cache 1437 -> 1685 MiB, slots 32 -> **38**;
+    `verify_batch2` 584.3 -> 569.9 ms, `verify_batch3` 508.7 -> 478.4 ms; profile total 1678.9 ->
+    **1626.3 ms** (-3.1%).
+  - 512/128 IQ3: placement 24/16 unchanged; cache 710 -> 919 MiB, slots 34 -> **44**;
+    `verify_batch2` 554.2 -> 541.9 ms, `verify_batch3` 492.4 -> 475.2 ms; total 1664.7 ->
+    **1639.7 ms** (-1.5%).
+  - With `OCAK_MTP_DRAFTS=4` the same slack adds slots: IQ4 42 -> 45-46, IQ3 43 -> 56 (env 4 + EMA
+    0.5 totals in the section above).
+  - 6200/128 default totals: **5665.3 ms** IQ4 / **5855.3 ms** IQ3 (`verify_batch2`+`verify_batch3`;
+    prefill kernels unchanged).
+- **Validation**: fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9; `ocak-engine` 287/55;
+  IQ3 + IQ4 parity `PARITY OK` default and env 4; `qwen4_hip_mtp_check` `maxdiff 0.0000` default and
+  env 4.
+
 ### Verification and current status
 
-- Gates at `c38d291` (PR #185): fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66
-  passed / 9 ignored; `ocak-engine` 284 passed / 54 ignored; IQ3 + IQ4 parity `PARITY OK`; IQ3 MTP
-  check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. Clean 3-run bench medians (HIP defaults, 95/95
-  MTP; host-noisy): 6200/128 IQ4 prefill 1307 tok/s / decode 84.7, IQ3 1293 / 92.7; 512/128 IQ4
-  984 / 96.1, IQ3 1275 / 101.6. (Default rustc 1.101 clippy has new lints in unrelated crates; keep
-  CI gates on 1.97.0.)
-- **Open PR**: https://github.com/Mechres/ocak/pull/185 (PR #179 merged as `936eec31`; branch rebased onto `d4bb8a38`).
+- Gates at `e377130` (rebased follow-ups): fmt / `cargo +1.97.0 clippy` / no-default clean;
+  `ocak-hip` 67 passed / 9 ignored; `ocak-engine` 287 passed / 55 ignored; IQ3 + IQ4 parity
+  `PARITY OK`; MTP check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK` (default and env 4). PR #185
+  gates at `c38d291`: `ocak-hip` 66/9, `ocak-engine` 284/54. (Default rustc 1.101 clippy has new
+  lints in unrelated crates; keep CI gates on 1.97.0.)
+- **PR #185** merged as `a63d3665`; follow-ups `4bf5e5b` (opt-in 4-draft verify) and `e377130`
+  (expert cache slack fill) are rebased onto it; new PR pending.
 - **Prefill 6200**: IQ4 4.77 s (1313 tok/s), IQ3 4.72 s (1326 tok/s) with PLE prefetch, vs VK
   4.76 s (1316 tok/s).
-- **Decode verify gap**: verify labels ~868 ms vs VK 843 ms (~25 ms); graphed total ~1477 ms
-  IQ4 / ~1496 ms IQ3 (3 drafts, batch 4). Eager profile (IQ4, prompt 1 / decode 128; note
+- **Decode**: default 2 drafts / 0.65 at 512/128 graphed total 1626.3 ms IQ4 / 1639.7 ms IQ3;
+  with `OCAK_MTP_DRAFTS=4` + `OCAK_MTP_EMA_THRESH=0.5` 1340.9 / 1395.6 ms (6200/128: 5665.3 / 5855.3
+  default; 5257.2 / 5518.1 opt-in). Eager profile (IQ4, prompt 1 / decode 128; note
   sub-50 us values are host/dispatch-inflated): `moe_cache_fill` 352 ms raw on the cache stream
   (`OCAK_QWEN4_CACHE_OVERLAP=0` costs +149 ms graphed, so overlap works), `qmv2/3_q8_0` ~417 ms
   (`ssm_out` 8.9 MB near bandwidth ceiling; small matrices latency-bound), `qmvid_q8_iq4_xs_b32`
   (4-row blocks `bc70bbc`) 217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms,
   `qmv1_q6_k` output head 86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation),
   q6_k hc_up 157 -> 60 ms with `3416eac`. No dedup port, no row-tiled dense qmv.
-- **Next targets**: merge PR #185, then rebase/push the follow-up (`2166c93` opt-in 4-draft verify);
-  default decode verify gap ~25 ms (batch4 ~27.3 ms/call; 4 drafts opt-in via `OCAK_MTP_DRAFTS=4`);
-  sparse remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled variant tried and
+- **Next targets**: push the rebased follow-ups (`4bf5e5b` opt-in 4-draft verify, `e377130` expert
+  cache slack fill) as a new PR; default 2-draft decode totals 1626.3 / 1639.7 ms at 512/128 and
+  5665.3 / 5855.3 ms at 6200/128 (env4 + EMA 0.5: 1340.9 / 1395.6 and 5257.2 / 5518.1 ms); sparse
+  remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled variant tried and
   reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
