@@ -1088,6 +1088,25 @@ impl Executor for VkExec {
         }
     }
 
+    fn can_copy_swa_ring(&self) -> bool {
+        self.swa.is_some()
+    }
+
+    fn copy_swa_ring(&mut self, from: usize, to: usize) -> Result<(), EngineError> {
+        let Some(swa) = &self.swa else { return Ok(()) };
+        let copies: Vec<_> = (0..self.kv.len())
+            .filter(|&i| self.kv_is_swa[i])
+            .map(|i| {
+                let at = |lease| swa.plan.page(lease, 0) as u64 * self.kv_page_words[i] as u64 * 4;
+                let bytes = (swa.plan.ring_pages * self.kv_page_words[i]) as u64 * 4;
+                (&self.kv[i], at(from), &self.kv[i], at(to), bytes)
+            })
+            .collect();
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
+        rec.copy_buf_regions(&copies);
+        rec.finish_and_wait().map_err(|e| EngineError::Backend(e.to_string()))
+    }
+
     fn save_ring_sequence(&self, pages: &[u32], lease: usize, out: &mut dyn std::io::Write) -> Result<bool, EngineError> {
         if self.swa.is_none() || pages.iter().any(|&p| p as usize >= self.kv_cap_pages) {
             return Ok(false);

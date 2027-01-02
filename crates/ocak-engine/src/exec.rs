@@ -452,6 +452,14 @@ pub trait Executor: Send {
     }
     /// Selects the ring lease the following single-sequence forwards (`forward*`) use.
     fn set_swa_lease(&mut self, _lease: usize) {}
+    /// Whether `copy_swa_ring` works.
+    fn can_copy_swa_ring(&self) -> bool {
+        false
+    }
+    /// Copies the ring of lease `from` to that of lease `to`.
+    fn copy_swa_ring(&mut self, _from: usize, _to: usize) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("copying a sliding-window ring".into()))
+    }
     /// Copies the small conv-history state of a linear-KV executor (Inkling) to host memory, so a later
     /// prompt that extends this one can resume from here. `None` when the executor has no such state.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {

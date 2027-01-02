@@ -339,6 +339,28 @@ impl NativeEngine {
         }
     }
 
+    /// Before a step of an answer, with `tokens` in the ring of `lease` so far: keeps the end of the prompt (its first
+    /// `prompt_len` tokens) in a ring of its own before a long answer overwrites it (`SwaLeases::ring_for_prompt`).
+    pub(super) fn keep_prompt_ring(&mut self, lease: Option<usize>, tokens: &[u32], prompt_len: usize) {
+        let (Some(lease), Some((plan, leases)), Some(prompt)) = (lease, &mut self.swa, tokens.get(..prompt_len)) else {
+            return;
+        };
+        if !self.exec.can_copy_swa_ring() {
+            return;
+        }
+        let written = tokens.len() + MAX_VERIFY_SPAN;
+        let Some(to) = leases.ring_for_prompt(plan, lease, prompt, written) else {
+            return;
+        };
+        match self.exec.copy_swa_ring(lease, to) {
+            Ok(()) => leases.retain_written(to, prompt.to_vec(), written),
+            Err(e) => {
+                eprintln!("ocak: the end of the prompt was not kept: {e}");
+                leases.release(to);
+            }
+        }
+    }
+
     /// Ends a sequence's SWA lease: kept for adoption when `retain` holds the tokens its ring covers, else freed.
     pub(super) fn swa_end(&mut self, lease: Option<usize>, retain: Option<Vec<u32>>) {
         if let (Some(l), Some((_, leases))) = (lease, &mut self.swa) {

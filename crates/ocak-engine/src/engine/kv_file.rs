@@ -477,10 +477,7 @@ fn restore_ring(
     };
     let pm = pager.match_prefix(prompt);
     pager.release(&pm.pages);
-    let in_memory = leases
-        .retained()
-        .filter_map(|(_, held, written)| resume_at(plan, held, written, prompt, pm.pages.len()));
-    if in_memory.max().is_some_and(|k| k >= from_file) {
+    if leases.resume(plan, prompt, pm.pages.len()).is_some_and(|k| k >= from_file) {
         return Err(Refused::NotNow);
     }
     let mut pages = Vec::with_capacity(n_pages);

@@ -844,6 +844,9 @@ impl NativeEngine {
                     }
                 }
             }
+            if !has_images {
+                self.keep_prompt_ring(self.swa_solo, &tokens, prompt_len);
+            }
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
             let raw_logits = req.logprobs.map(|_| logits_buf.clone());
             // The reasoning limit goes first: a token that is waiting was chosen without looking at it.
