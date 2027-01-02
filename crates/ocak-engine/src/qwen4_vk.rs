@@ -2026,19 +2026,24 @@ impl Qwen4VkExec {
         self.cap = new_cap;
         // Other programs may have taken VRAM since load: never plan past what is free now. The driver releases freed
         // buffers lazily, so wait (up to 3 s) for the telemetry to show the memory just given back, until what it shows gives
-        // the planned placement: the caches stop at 128 experts, so that may take less than the whole budget.
+        // the planned placement: the caches stop at 128 experts, so that may take less than the whole budget. It can also stay
+        // a little below the plan for good (RX 6700 XT: 85 MiB): stop too when it rose and then held still for 0.3 s.
         let plan_budget = self.plan_budget(new_cap);
         self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let mut budget = plan_budget;
         let target = self.gs.pi.plan(plan_budget).0;
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let (mut first, mut last, mut still) = (None, 0, 0);
         for _ in 0..30 {
             let Some(free) = dgpu_free(&self.ctx) else {
                 break;
             };
+            let first = *first.get_or_insert(free);
+            still = if free > last { 0 } else { still + 1 };
+            last = free;
             let live = (held + free).saturating_sub(512 << 20);
             budget = plan_budget.min(live);
-            if self.gs.pi.plan(budget).0 == target {
+            if self.gs.pi.plan(budget).0 == target || (free > first && still >= 3) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
