@@ -673,7 +673,7 @@ impl NativeEngine {
                 )?),
                 #[cfg(not(feature = "hip"))]
                 BackendKind::Hip => return Err(EngineError::Backend("hip feature disabled".into())),
-                BackendKind::CpuAvx2 => Box::new(CpuExec::new(Arc::clone(&g), cfg.clone(), n_pages)?),
+                BackendKind::CpuAvx2 => Box::new(CpuExec::new_with_swa(Arc::clone(&g), cfg.clone(), n_pages, swa_plan.clone())?),
             }
         };
         let backend_name = exec.name();

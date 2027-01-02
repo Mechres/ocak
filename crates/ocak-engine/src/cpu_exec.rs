@@ -144,7 +144,7 @@ struct CpuScratch {
     dn_norm: Vec<f32>,
 }
 
-/// Paged KV cache backing store for `CpuExec`: uses IEEE-754 F16 on x86_64 hosts with hardware F16C
+/// Paged KV cache backing store for one layer of `CpuExec`: uses IEEE-754 F16 on x86_64 hosts with hardware F16C
 /// (halving KV memory footprint and long-context memory bandwidth) unless `OCAK_CPU_KV_F32=1`.
 enum CpuKv {
     F16(Vec<u16>),
@@ -165,6 +165,20 @@ impl CpuKv {
         match self {
             Self::F16(v) => v.len(),
             Self::F32(v) => v.len(),
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::F16(v) => v.len() * 2,
+            Self::F32(v) => v.len() * 4,
+        }
+    }
+
+    fn resize(&mut self, new_len: usize) {
+        match self {
+            Self::F16(v) => v.resize(new_len, 0),
+            Self::F32(v) => v.resize(new_len, 0.0),
         }
     }
 
@@ -250,8 +264,22 @@ pub struct CpuExec {
     ple_tok: Option<TensorInfo>,
     ple_model_proj: Option<TensorInfo>,
     ple_proj_norm: Vec<f32>,
-    kv: CpuKv,
-    layer_stride: usize,
+    /// Per-KV-layer paged caches (growable on demand for non-SWA layers; fixed ring pool for SWA layers).
+    kv_layers: Vec<CpuKv>,
+    /// Per-KV-layer `kv_dim` (`n_head_kv * head_dim`, supporting heterogeneous head dims like Gemma 4).
+    kv_layer_dims: Vec<usize>,
+    /// Per-KV-layer flag: true when this layer uses the SWA ring pool.
+    kv_is_swa: Vec<bool>,
+    /// Currently allocated physical pages for non-SWA layers.
+    kv_cap_pages: usize,
+    /// Maximum physical pages allowed for non-SWA layers.
+    kv_max_pages: usize,
+    /// SWA ring pool plan when enabled.
+    swa_plan: Option<crate::swa_pool::SwaPlan>,
+    /// Active SWA lease index for single-sequence forwards.
+    swa_lease: usize,
+    /// Scratch ring page table mapping logical page `p` to `swa_lease * ring_pages + p % ring_pages`.
+    swa_pt: Vec<u32>,
     logits: Vec<f32>,
     hidden: Vec<f32>,
     scratch: CpuScratch,
@@ -377,6 +405,15 @@ fn norm_heads(x: &mut [f32], w: &Option<Vec<f32>>, heads: usize, hd: usize, eps:
 
 impl CpuExec {
     pub fn new(g: Arc<GgufFile>, cfg: ModelConfig, n_pages: usize) -> Result<Self, EngineError> {
+        Self::new_with_swa(g, cfg, n_pages, None)
+    }
+
+    pub fn new_with_swa(
+        g: Arc<GgufFile>,
+        cfg: ModelConfig,
+        n_pages: usize,
+        swa_plan: Option<crate::swa_pool::SwaPlan>,
+    ) -> Result<Self, EngineError> {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for (i, &kind) in cfg.layer_kinds.iter().enumerate() {
             let phys = cfg.layer_src[i];
@@ -588,7 +625,32 @@ impl CpuExec {
         }
         let embd = t(&g, "token_embd.weight")?;
         let output = if cfg.tied_output { embd.clone() } else { t(&g, "output.weight")? };
-        let layer_stride = n_pages * 2 * ops::PAGE * cfg.kv_dim();
+        let kv_dims_raw = cfg.kv_layer_dims();
+        let kv_layer_dims: Vec<usize> = kv_dims_raw.iter().map(|&(nkv, hd)| nkv * hd).collect();
+        let kv_is_swa: Vec<bool> = match &swa_plan {
+            Some(p) => (0..cfg.n_kv_layers).map(|i| p.layer_swa.get(i).copied().unwrap_or(false)).collect(),
+            None => vec![false; cfg.n_kv_layers],
+        };
+        // Growable KV pool: start global layers at up to 256 pages (4096 tokens) and double on demand up to n_pages.
+        const INIT_PAGES: usize = 256;
+        let kv_cap_pages = n_pages.min(INIT_PAGES);
+        let swa_pages = swa_plan.as_ref().map_or(0, |p| p.pool_pages());
+        let kv_layers: Vec<CpuKv> = (0..cfg.n_kv_layers)
+            .map(|i| {
+                let pages = if kv_is_swa[i] { swa_pages } else { kv_cap_pages };
+                let dim = kv_layer_dims.get(i).copied().unwrap_or_else(|| cfg.kv_dim());
+                CpuKv::new(pages * 2 * ops::PAGE * dim)
+            })
+            .collect();
+        if kv_cap_pages < n_pages && kv_is_swa.iter().any(|&s| !s) {
+            let init_mb: usize = kv_layers.iter().map(|k| k.byte_len()).sum::<usize>() >> 20;
+            eprintln!(
+                "ocak: cpu KV: growable pool {} tokens ({} MiB) initially, grows up to {} tokens",
+                kv_cap_pages * ops::PAGE,
+                init_mb,
+                n_pages * ops::PAGE
+            );
+        }
         let (ple_tok, ple_model_proj, ple_proj_norm) = if cfg.per_layer_dim > 0 {
             (
                 Some(t(&g, "per_layer_token_embd.weight")?),
@@ -625,8 +687,14 @@ impl CpuExec {
             // Logit multiplier (Muse Glimmer) folded into the final norm: the head is linear.
             out_norm: f32t(&g, &cfg.output_norm_name)?.into_iter().map(|v| v * cfg.logit_scale).collect(),
             rope_factors: cfg.rope_factor_table(&g),
-            kv: CpuKv::new(layer_stride * cfg.n_kv_layers),
-            layer_stride,
+            kv_layers,
+            kv_layer_dims,
+            kv_is_swa,
+            kv_cap_pages,
+            kv_max_pages: n_pages,
+            swa_plan,
+            swa_lease: 0,
+            swa_pt: Vec::new(),
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
             scratch: CpuScratch::default(),
@@ -835,6 +903,49 @@ impl CpuExec {
 }
 
 impl CpuExec {
+    /// Grows non-SWA per-layer KV buffers on demand so `need_pages` physical pages fit.
+    fn ensure_kv_cap(&mut self, need_pages: usize) -> Result<(), EngineError> {
+        if need_pages <= self.kv_cap_pages {
+            return Ok(());
+        }
+        if need_pages > self.kv_max_pages {
+            return Err(EngineError::Context(format!(
+                "KV page {need_pages} exceeds pool limit {}",
+                self.kv_max_pages
+            )));
+        }
+        let mut new_cap = self.kv_cap_pages.max(64);
+        while new_cap < need_pages {
+            new_cap = (new_cap * 2).min(self.kv_max_pages);
+        }
+        for (i, kv) in self.kv_layers.iter_mut().enumerate() {
+            if self.kv_is_swa[i] {
+                continue;
+            }
+            let dim = self.kv_layer_dims[i];
+            kv.resize(new_cap * 2 * ops::PAGE * dim);
+        }
+        self.kv_cap_pages = new_cap;
+        Ok(())
+    }
+
+    fn ensure_kv_cap_for_pt(&mut self, page_table: &[u32]) -> Result<(), EngineError> {
+        if let Some(&max_p) = page_table.iter().max() {
+            self.ensure_kv_cap(max_p as usize + 1)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_swa_pt(&mut self, max_pos: usize) {
+        let Some(plan) = &self.swa_plan else { return };
+        let need = max_pos / ops::PAGE + 1;
+        let base = self.swa_lease * plan.ring_pages;
+        self.swa_pt.resize(need, 0);
+        for (p, dst) in self.swa_pt.iter_mut().enumerate() {
+            *dst = (base + p % plan.ring_pages) as u32;
+        }
+    }
+
     /// Runs `layers` over the hidden state `x` of the token at KV slot `pos`. `vis_end`: keys below it are visible
     /// even ahead of `pos` (see `ops::attention_swa_cap_vis`); `kv_only` stops each attention layer after writing
     /// its key and value (the first pass over a bidirectional image block).
@@ -852,6 +963,8 @@ impl CpuExec {
         vis_end: usize,
         kv_only: bool,
     ) -> Result<(), EngineError> {
+        self.ensure_kv_cap_for_pt(page_table)?;
+        self.prepare_swa_pt(pos.max(vis_end.saturating_sub(1)));
         let c = &self.cfg;
         let mut x = std::mem::take(x_io);
         let trace = std::env::var_os("OCAK_CPU_TRACE_LAYERS").is_some();
@@ -986,9 +1099,13 @@ impl CpuExec {
                     if grow != 1.0 {
                         q.iter_mut().for_each(|x| *x *= grow);
                     }
-                    let off = *kv_layer_idx * self.layer_stride;
+                    let pt = if self.kv_is_swa[*kv_layer_idx] {
+                        &self.swa_pt[..]
+                    } else {
+                        page_table
+                    };
                     if *writes_kv {
-                        self.kv.write(k, v, off, page_table, pos, kv_dim);
+                        self.kv_layers[*kv_layer_idx].write(k, v, 0, pt, pos, kv_dim);
                     }
                     if kv_only {
                         // The image block's keys and values of this layer are in; its attention comes in a second pass.
@@ -996,10 +1113,10 @@ impl CpuExec {
                     }
                     sc.attn.resize(q_dim, 0.0);
                     let attn = &mut sc.attn[..q_dim];
-                    self.kv.attention(
+                    self.kv_layers[*kv_layer_idx].attention(
                         q,
-                        off,
-                        page_table,
+                        0,
+                        pt,
                         attn,
                         n_h,
                         n_kv,
@@ -1416,7 +1533,7 @@ impl CpuExec {
         need_last_row: bool,
     ) -> Result<Vec<f32>, EngineError> {
         let x = self.embed_rows(tokens)?;
-        let x = self.layers_batched(x, pos0, page_table, false, Some(need_last_row), false);
+        let x = self.layers_batched(x, pos0, page_table, false, Some(need_last_row), false)?;
         Ok(x[x.len() - self.cfg.n_embd..].to_vec())
     }
 
@@ -1435,7 +1552,7 @@ impl CpuExec {
             }
             return Ok(());
         }
-        let x = self.layers_batched(embds.to_vec(), pos0, page_table, false, Some(out.logits || out.hidden), false);
+        let x = self.layers_batched(embds.to_vec(), pos0, page_table, false, Some(out.logits || out.hidden), false)?;
         self.finish(&x[x.len() - e..], out);
         Ok(())
     }
@@ -1472,7 +1589,7 @@ impl CpuExec {
             self.ensure_verify_rec_snaps(n - 1);
         }
         let x = self.embed_rows(tokens)?;
-        let x = self.layers_batched(x, pos0, page_table, false, None, save_rec);
+        let x = self.layers_batched(x, pos0, page_table, false, None, save_rec)?;
         let e = self.cfg.n_embd;
         let v = self.cfg.n_vocab;
         let eps = self.cfg.eps;
@@ -1531,9 +1648,13 @@ impl CpuExec {
         canvas: bool,
         last_layer_need_row: Option<bool>,
         save_rec_snaps: bool,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, EngineError> {
         let e = self.cfg.n_embd;
         let n = x.len() / e;
+        self.ensure_kv_cap_for_pt(page_table)?;
+        if n > 0 {
+            self.prepare_swa_pt(pos0 + n - 1);
+        }
         let c = self.cfg.clone();
         let ff = c.n_ff;
         let mut xn = vec![0f32; n * e];
@@ -1601,7 +1722,11 @@ impl CpuExec {
                     let (q_dim, kv_dim) = (n_h * hd, n_kv * hd);
                     let late = c.spec().qk_norm_after_rope;
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
-                    let off = *kv_layer_idx * self.layer_stride;
+                    let pt = if self.kv_is_swa[*kv_layer_idx] {
+                        &self.swa_pt[..]
+                    } else {
+                        page_table
+                    };
                     if last_skip {
                         if *writes_kv {
                             let mut k = vec![0f32; n * kv_dim];
@@ -1627,11 +1752,11 @@ impl CpuExec {
                                 if late {
                                     norm_heads(kt, k_norm, n_kv, hd, c.eps);
                                 }
-                                self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
+                                self.kv_layers[*kv_layer_idx].write(kt, vt, 0, pt, pos0 + t, kv_dim);
                             }
                         }
                         if !keep_last_row {
-                            return x;
+                            return Ok(x);
                         }
                         let xn_last = &xn[t_last * e..(t_last + 1) * e];
                         let mut q = vec![0f32; q_dim];
@@ -1662,10 +1787,10 @@ impl CpuExec {
                             q.iter_mut().for_each(|x| *x *= grow);
                         }
                         let mut attn = vec![0f32; q_dim];
-                        self.kv.attention(
+                        self.kv_layers[*kv_layer_idx].attention(
                             &q,
-                            off,
-                            page_table,
+                            0,
+                            pt,
                             &mut attn,
                             n_h,
                             n_kv,
@@ -1767,12 +1892,12 @@ impl CpuExec {
                                 if late {
                                     norm_heads(kt, k_norm, n_kv, hd, c.eps);
                                 }
-                                self.kv.write(kt, vt, off, page_table, pos0 + t, kv_dim);
+                                self.kv_layers[*kv_layer_idx].write(kt, vt, 0, pt, pos0 + t, kv_dim);
                             }
                         }
                         // Every key / value of the batch is in the cache; token t attends to positions <= pos0 + t.
                         let mut attn = vec![0f32; n * q_dim];
-                        let kv = &self.kv;
+                        let kv = &self.kv_layers[*kv_layer_idx];
                         let sk = attn_sinks.as_deref();
                         #[derive(Copy, Clone)]
                         struct SyncMutF32(*mut f32);
@@ -1793,8 +1918,8 @@ impl CpuExec {
                             let at = unsafe { std::slice::from_raw_parts_mut(attn_ptr.ptr().add(t * q_dim), q_dim) };
                             kv.attention(
                                 &q[t * q_dim..(t + 1) * q_dim],
-                                off,
-                                page_table,
+                                0,
+                                pt,
                                 at,
                                 n_h,
                                 n_kv,
@@ -1864,7 +1989,7 @@ impl CpuExec {
                             if save_rec_snaps {
                                 self.verify_rec_snaps = rec_snaps;
                             }
-                            return x;
+                            return Ok(x);
                         }
                         mvh(
                             g,
@@ -1996,7 +2121,7 @@ impl CpuExec {
                             if save_rec_snaps {
                                 self.verify_rec_snaps = rec_snaps;
                             }
-                            return x;
+                            return Ok(x);
                         }
                         mvh(
                             g,
@@ -2125,7 +2250,7 @@ impl CpuExec {
         if save_rec_snaps {
             self.verify_rec_snaps = rec_snaps;
         }
-        x
+        Ok(x)
     }
 
     /// Final norm and logits of the last hidden state `x`.
@@ -2307,7 +2432,7 @@ impl Executor for CpuExec {
             ));
         }
         let x = self.embed_rows(tokens)?;
-        let x = self.layers_batched(x, 0, page_table, true, None, false);
+        let x = self.layers_batched(x, 0, page_table, true, None, false)?;
         self.finish(&x[x.len() - self.cfg.n_embd..], out);
         Ok(())
     }
@@ -2574,7 +2699,7 @@ impl Executor for CpuExec {
             ops::add(&mut x, &h);
         }
         x.chunks_exact_mut(e).for_each(|r| embd_rms_norm(r, eps));
-        let x = self.layers_batched(x, step.pos, page_table, true, None, false);
+        let x = self.layers_batched(x, step.pos, page_table, true, None, false)?;
 
         let (nv, cap) = (self.cfg.n_vocab, self.cfg.logit_softcap);
         let mut guess = CanvasGuess::default();
@@ -2623,13 +2748,24 @@ impl Executor for CpuExec {
         self.forward(0, pos, page_table, out)
     }
 
+    fn swa_plan(&self) -> Option<&crate::swa_pool::SwaPlan> {
+        self.swa_plan.as_ref()
+    }
+
+    fn set_swa_lease(&mut self, lease: usize) {
+        self.swa_lease = lease;
+    }
+
     fn export_kv_page(&self, layer: usize, page: u32, kv_dim: usize, out: &mut [f32]) -> Result<(), EngineError> {
+        let Some(kv) = self.kv_layers.get(layer) else {
+            return Err(EngineError::Backend("KV layer out of range".into()));
+        };
         let n = 2 * ops::PAGE * kv_dim;
-        let base = layer * self.layer_stride + page as usize * n;
-        if base + n > self.kv.len() || out.len() < n {
+        let base = page as usize * n;
+        if base + n > kv.len() || out.len() < n {
             return Err(EngineError::Backend("KV page export out of range".into()));
         }
-        match &self.kv {
+        match kv {
             CpuKv::F16(buf) => ops::f16_to_f32_slice(&buf[base..base + n], &mut out[..n]),
             CpuKv::F32(buf) => out[..n].copy_from_slice(&buf[base..base + n]),
         }
@@ -2637,12 +2773,19 @@ impl Executor for CpuExec {
     }
 
     fn import_kv_page(&mut self, layer: usize, page: u32, kv_dim: usize, data: &[f32]) -> Result<(), EngineError> {
+        if layer >= self.kv_layers.len() {
+            return Err(EngineError::Backend("KV layer out of range".into()));
+        }
+        if !self.kv_is_swa[layer] {
+            self.ensure_kv_cap(page as usize + 1)?;
+        }
+        let kv = &mut self.kv_layers[layer];
         let n = 2 * ops::PAGE * kv_dim;
-        let base = layer * self.layer_stride + page as usize * n;
-        if base + n > self.kv.len() || data.len() < n {
+        let base = page as usize * n;
+        if base + n > kv.len() || data.len() < n {
             return Err(EngineError::Backend("KV page import out of range".into()));
         }
-        match &mut self.kv {
+        match kv {
             CpuKv::F16(buf) => ops::f32_to_f16_slice(&data[..n], &mut buf[base..base + n]),
             CpuKv::F32(buf) => buf[base..base + n].copy_from_slice(&data[..n]),
         }
