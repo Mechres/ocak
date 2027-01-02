@@ -809,7 +809,7 @@ impl VkContext {
             // default reports 32) get every pipeline pinned to 32. Where 32 is merely allowed,
             // only the int8 prefill matmuls are pinned: wave32 measured faster for them
             // (+3-10% prefill) and slower for the decode matvecs (-10-19% per kernel).
-            let (sg_min_below_32, sg32_allowed, sg16_allowed, full_subgroups) = {
+            let (sg_min_below_32, sg32_allowed, sg16_allowed, sg64_only, full_subgroups) = {
                 let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
                 let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
                 instance.get_physical_device_properties2(phys, &mut props2);
@@ -824,13 +824,31 @@ impl VkContext {
                     && p13.min_subgroup_size <= 16
                     && p13.max_subgroup_size >= 16
                     && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
-                (p13.min_subgroup_size < 32, allowed, allowed16, f13.compute_full_subgroups != 0)
+                let wave64_only = subgroup_size == 64 && p13.min_subgroup_size == 64 && p13.max_subgroup_size == 64;
+                (
+                    p13.min_subgroup_size < 32,
+                    allowed,
+                    allowed16,
+                    wave64_only,
+                    f13.compute_full_subgroups != 0,
+                )
             };
-            let attn_rows = has_fp16 && sg32_allowed && crate::select::attn_rows(radv) && {
+            let has_sg_shuffle = {
                 let mut sg = vk::PhysicalDeviceSubgroupProperties::default();
                 let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut sg);
                 instance.get_physical_device_properties2(phys, &mut p2);
-                full_subgroups && sg.supported_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)
+                sg.supported_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)
+            };
+            let attn_rows_sg: u32 = if has_fp16 && crate::select::attn_rows(radv) && has_sg_shuffle {
+                if sg32_allowed && full_subgroups {
+                    32
+                } else if sg64_only && !cfg!(windows) {
+                    64
+                } else {
+                    0
+                }
+            } else {
+                0
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
@@ -902,8 +920,8 @@ impl VkContext {
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin || coopmat || attn_rows)
-                .compute_full_subgroups(coopmat || attn_rows);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin || coopmat || attn_rows_sg == 32)
+                .compute_full_subgroups(coopmat || attn_rows_sg == 32);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default()
                 .features(vk::PhysicalDeviceFeatures::default().shader_int16(has_int16))
                 .push_next(&mut feat12)
@@ -972,7 +990,7 @@ impl VkContext {
                 row_tiles || cfg!(test),
                 coopmat_k,
                 coopmat_attn,
-                attn_rows,
+                attn_rows_sg,
                 has_fp16,
                 cache,
             );

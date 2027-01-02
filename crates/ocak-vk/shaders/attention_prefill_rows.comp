@@ -32,7 +32,9 @@ float fdot2mix(f16vec2 a, f16vec2 b, float c);
 #ifndef RPL
 #define RPL 8u
 #endif
-#define SG 32u                  // the pipeline is pinned to it and needs full subgroups
+#ifndef SG
+#define SG 32u                  // the pipeline is pinned to 32 (or native 64 on wave64-only GCN)
+#endif
 #define NT (R / RPL * SG)
 #define CG (SG / DL)
 #define KPL (BK / CG)           // a divisor of the 16 keys of a page

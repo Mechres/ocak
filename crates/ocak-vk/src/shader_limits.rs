@@ -77,6 +77,7 @@ fn is_fp16_gated(base: &str) -> bool {
         || base.starts_with("attention_prefill_cm")
         || base.ends_with("_f2")
         || base.ends_with("_p16")
+        || base.ends_with("_p16_w64")
 }
 
 #[test]

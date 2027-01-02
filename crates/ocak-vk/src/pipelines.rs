@@ -706,7 +706,7 @@ impl Pipelines {
         row_tiles: bool,
         coopmat: Option<u32>,
         coopmat_attn: bool,
-        attn_rows: bool,
+        attn_rows_sg: u32,
         has_fp16: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
@@ -1639,7 +1639,17 @@ impl Pipelines {
             } else {
                 None
             },
-            attention_prefill_rows: if has_fp16 && attn_rows {
+            attention_prefill_rows: if has_fp16 && attn_rows_sg == 64 {
+                let bp_w64 = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
+                    build_pipeline(device, spv, name, 5, 60, use_push_desc, 0, false, cache).map(|p| (hd, p, rows))
+                };
+                // Only head_dim >= 256: measured -17..-20% on Vega 7 vs attention_prefill_256q, while
+                // head_dim <= 128 stays faster on attention_prefill_128q (64 rows/WG).
+                vec![
+                    bp_w64(256, kv_spv!("attention_prefill_256r_p16_w64"), "attention_prefill_256r_p16_w64", 24)?,
+                    bp_w64(512, kv_spv!("attention_prefill_512r_p16_w64"), "attention_prefill_512r_p16_w64", 24)?,
+                ]
+            } else if has_fp16 && attn_rows_sg == 32 {
                 let bp_rows = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
                     build_pipeline(device, spv, name, 5, 60, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
                 };
@@ -1676,7 +1686,15 @@ impl Pipelines {
             } else {
                 vec![]
             },
-            attention_prefill_few: if has_fp16 && attn_rows {
+            attention_prefill_few: if has_fp16 && attn_rows_sg == 64 {
+                let bp_w64 = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
+                    build_pipeline(device, spv, name, 5, 60, use_push_desc, 0, false, cache).map(|p| (hd, p, rows))
+                };
+                vec![
+                    bp_w64(256, kv_spv!("attention_prefill_256s_p16_w64"), "attention_prefill_256s_p16_w64", 8)?,
+                    bp_w64(512, kv_spv!("attention_prefill_512s_p16_w64"), "attention_prefill_512s_p16_w64", 8)?,
+                ]
+            } else if has_fp16 && attn_rows_sg == 32 {
                 let bp_rows = |hd: u32, spv: &[u8], name: &'static str, rows: u32| {
                     build_pipeline(device, spv, name, 5, 60, use_push_desc, 32, true, cache).map(|p| (hd, p, rows))
                 };
@@ -1700,7 +1718,7 @@ impl Pipelines {
             } else {
                 vec![]
             },
-            attention_prefill_short: if !has_fp16 || attn_rows {
+            attention_prefill_short: if !has_fp16 || attn_rows_sg != 0 {
                 None
             } else {
                 match qreg {
@@ -1715,7 +1733,7 @@ impl Pipelines {
             },
             attention_prefill_q: match qreg {
                 // Windows without the mixed-float dot keeps them for the heads that do not fit the rows (see above).
-                _ if has_fp16 && attn_rows && (has_mixed_dot || !cfg!(windows)) => vec![],
+                _ if has_fp16 && attn_rows_sg != 0 && (has_mixed_dot || !cfg!(windows)) => vec![],
                 AttnQreg::Off => vec![],
                 _ if has_mixed_dot => vec![
                     (

@@ -434,6 +434,29 @@ fn main() {
             "shaders/attention_prefill_rows.comp",
             &["-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=8u", "-DRPL=4u"],
         ),
+        // Wave64-only GCN 5 / Vega builds (SG=64, packed fp16, no shared memory, no FDOT2).
+        // Kept to head_dim >= 256 where wave64 register attention beats attention_prefill_256q by 17-20%;
+        // head_dim <= 128 stays on attention_prefill_128q (64 rows/WG).
+        (
+            "attention_prefill_256r_p16_w64",
+            "shaders/attention_prefill_rows.comp",
+            &["-DSG=64u", "-DHD=256u", "-DDL=16u", "-DBK=16u", "-DR=24u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_512r_p16_w64",
+            "shaders/attention_prefill_rows.comp",
+            &["-DSG=64u", "-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=24u", "-DRPL=6u"],
+        ),
+        (
+            "attention_prefill_256s_p16_w64",
+            "shaders/attention_prefill_rows.comp",
+            &["-DSG=64u", "-DHD=256u", "-DDL=16u", "-DBK=16u", "-DR=8u", "-DRPL=4u"],
+        ),
+        (
+            "attention_prefill_512s_p16_w64",
+            "shaders/attention_prefill_rows.comp",
+            &["-DSG=64u", "-DHD=512u", "-DDL=32u", "-DBK=8u", "-DR=8u", "-DRPL=4u"],
+        ),
         // The register builds without VK_VALVE_shader_mixed_float_dot_product. ms per call at 12k tokens on an RX 6700 XT
         // (the shared-memory builds with 48 KB / 32 KB, and the _f2 builds): head_dim 128 19.1 (21.1, 13.7), 256 22.6
         // (48.8 / 58.2, 16.0), 512 25.7 (161, 20.2). Query registers or tiles as fp32 instead of packed fp16: 5-90% slower.
@@ -794,6 +817,10 @@ fn main() {
         "attention_prefill_512s_f2",
         "attention_prefill_512r_p16",
         "attention_prefill_512s_p16",
+        "attention_prefill_256r_p16_w64",
+        "attention_prefill_256s_p16_w64",
+        "attention_prefill_512r_p16_w64",
+        "attention_prefill_512s_p16_w64",
     ];
     if for_windows() {
         // 4 keys per lane instead of 8: with 8 the arrays stay in scratch memory even unrolled (see `unroll_rows`). ms per
