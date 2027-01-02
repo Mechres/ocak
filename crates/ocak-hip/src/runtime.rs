@@ -315,13 +315,8 @@ impl HipContext {
     pub fn compile_module(self: &Arc<Self>, source: &str, unit_name: &str, extra_opts: &[&str]) -> Result<HipModule, HipError> {
         let rtc = self.rtc()?;
         crate::audit::record_module(unit_name, &self.info.gfx_arch, extra_opts);
-        let patched;
-        let source = if crate::prelude::needs_portable_prelude(&self.info.gfx_arch) {
-            patched = crate::prelude::portable_for_rdna3(source);
-            patched.as_str()
-        } else {
-            source
-        };
+        let source = crate::prelude::source_for_arch(source, &self.info.gfx_arch);
+        let source = source.as_ref();
         let hsaco = rtc.compile_cached(source, unit_name, &self.info.gfx_arch, extra_opts)?;
         match self.load_module(&hsaco) {
             Ok(m) => Ok(m),

@@ -479,6 +479,23 @@ pub fn needs_portable_prelude(gfx_arch: &str) -> bool {
     gfx_arch.starts_with("gfx11") || gfx_arch.starts_with("gfx12")
 }
 
+/// The body of `lds_barrier` in the prelude, as the rewrites below look for it.
+const LDS_BARRIER_ASM: &str = "asm volatile(\"s_waitcnt lgkmcnt(0)\\n\\ts_barrier\" ::: \"memory\");";
+
+/// The source to compile for `gfx_arch`. RDNA2 gets it unchanged.
+pub fn source_for_arch<'a>(src: &'a str, gfx_arch: &str) -> std::borrow::Cow<'a, str> {
+    if needs_portable_prelude(gfx_arch) {
+        portable_for_rdna3(src).into()
+    } else if gfx_arch.starts_with("gfx101") {
+        // RDNA1: an RX 5500 XT (gfx1012) now and then computes NaN in the Q4_K prompt kernel (issue #172). The
+        // hand-written barrier is invisible to the compiler and lets global loads stay open across it, so these
+        // cards get the compiler's own barrier, which waits for them.
+        src.replace(LDS_BARRIER_ASM, "__syncthreads();").into()
+    } else {
+        src.into()
+    }
+}
+
 /// Rewrites the RDNA2-only pieces of the prelude for RDNA3 / RDNA4: `sdot4` on the iu8 dot, the plain-builtin
 /// `sdot4_zero` branch (via a prepended define) and a `__syncthreads` based `lds_barrier`. It is applied to the
 /// source only for those targets, because even comment-only edits to the shared prelude shift RDNA2 code
@@ -486,7 +503,6 @@ pub fn needs_portable_prelude(gfx_arch: &str) -> bool {
 pub fn portable_for_rdna3(src: &str) -> String {
     let dot = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, acc, false);";
     let dot_zero = "return __builtin_amdgcn_sdot4((i32)a, (i32)b, 0, false);";
-    let barrier = "asm volatile(\"s_waitcnt lgkmcnt(0)\\n\\ts_barrier\" ::: \"memory\");";
     // Both operands signed: the same integer as `sdot4`.
     let iu8_dot = "return __builtin_amdgcn_sudot4(true, (i32)a, true, (i32)b, acc, false);";
     let mut out = String::with_capacity(src.len() + 256);
@@ -494,7 +510,7 @@ pub fn portable_for_rdna3(src: &str) -> String {
     out.push_str(
         &src.replace(dot, iu8_dot)
             .replace(dot_zero, "return sdot4(a, b, 0);")
-            .replace(barrier, "__syncthreads();"),
+            .replace(LDS_BARRIER_ASM, "__syncthreads();"),
     );
     out
 }
@@ -524,5 +540,15 @@ mod tests {
         assert!(out.starts_with("#define OCAK_SDOT4_ZERO_BUILTIN 1"));
         assert!(super::needs_portable_prelude("gfx1100") && super::needs_portable_prelude("gfx1201"));
         assert!(!super::needs_portable_prelude("gfx1031"));
+    }
+
+    #[test]
+    fn rdna1_gets_the_compiler_barrier_and_rdna2_the_same_source() {
+        let src = super::HIP_PRELUDE;
+        let rdna1 = super::source_for_arch(src, "gfx1012");
+        assert!(!rdna1.contains("s_waitcnt"), "hand-written barrier left in");
+        assert!(rdna1.contains("__builtin_amdgcn_sdot4"), "RDNA1 has no mixed-sign dot");
+        assert_eq!(super::source_for_arch(src, "gfx1031"), src);
+        assert!(super::source_for_arch(src, "gfx1200").contains("__builtin_amdgcn_sudot4"));
     }
 }
