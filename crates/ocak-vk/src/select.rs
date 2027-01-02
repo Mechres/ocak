@@ -113,7 +113,11 @@ pub(crate) const Q8_SCRATCH_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const LOW_VRAM_THRESHOLD: u64 = 4u64 << 30;
 pub(crate) const SMALL_GPU_VRAM_THRESHOLD: u64 = 2u64 << 30;
 pub(crate) const LOW_VRAM_ATTN_SCRATCH_BYTES: u64 = 8 << 20;
+pub(crate) const IGPU_ATTN_SCRATCH_BYTES: u64 = 16 << 20;
 pub(crate) const LOW_VRAM_Q8_SCRATCH_BYTES: u64 = 16 << 20;
+/// Int8 activation scratch when batched prefill does not use int8 matmuls (`!use_mmq_prefill`):
+/// only 1..16-token decode/verify matvecs use it (< 2 MiB even at k = 16384).
+pub(crate) const DECODE_ONLY_Q8_SCRATCH_BYTES: u64 = 8 << 20;
 pub(crate) const LOW_VRAM_STAGING_SIZE: u64 = 16 << 20;
 
 /// Whether a discrete GPU has a small reported VRAM budget (<=4 GiB).
@@ -131,14 +135,18 @@ pub(crate) fn is_small_gpu(amd_apu: bool, discrete: bool, vram_bytes: u64) -> bo
 pub(crate) fn attn_scratch_bytes(vram_bytes: u64, discrete: bool, light: bool) -> u64 {
     if light || is_low_vram(vram_bytes, discrete) {
         LOW_VRAM_ATTN_SCRATCH_BYTES
+    } else if !discrete {
+        IGPU_ATTN_SCRATCH_BYTES
     } else {
         crate::context::ATTN_SCRATCH_BYTES
     }
 }
 
 /// Int8 activation scratch buffer size in bytes.
-pub(crate) fn q8_scratch_bytes(vram_bytes: u64, discrete: bool) -> u64 {
-    if is_low_vram(vram_bytes, discrete) {
+pub(crate) fn q8_scratch_bytes(vram_bytes: u64, discrete: bool, use_mmq_prefill: bool) -> u64 {
+    if !use_mmq_prefill {
+        DECODE_ONLY_Q8_SCRATCH_BYTES
+    } else if is_low_vram(vram_bytes, discrete) {
         LOW_VRAM_Q8_SCRATCH_BYTES
     } else {
         Q8_SCRATCH_BYTES
@@ -366,18 +374,18 @@ pub(crate) fn pin_dense_matmuls(vendor_id: u32, rdna3_plus: bool) -> bool {
     vendor_id == 0x1002 && !rdna3_plus
 }
 
-/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD APUs before RDNA2 (GCN 5 /
-/// Vega) have no int8 dot product (drivers emulate it) but packed fp16 at twice the rate, so the fp16 tiles are ~45-50 %
-/// faster there; decode keeps `qmv_int8`. `OCAK_MMQ=0|1` overrides this.
-pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
+/// Whether to use the integer-dot prefill matmul (`qmm_q8`) by default for this device. AMD GPUs before RDNA2 (GCN 5 /
+/// Vega APUs and discrete Vega 56/64/VII) have no int8 dot product (drivers emulate it) but packed fp16 at twice the rate,
+/// so the fp16 tiles are ~45-50 % faster there; decode keeps `qmv_int8`. `OCAK_MMQ=0|1` overrides this.
+pub(crate) fn use_mmq_prefill(vendor_id: u32, integrated: bool, int8_dot: bool, has_fp16: bool) -> bool {
     if let Ok(v) = std::env::var("OCAK_MMQ") {
         return v != "0";
     }
-    use_mmq_prefill_default(vendor_id, integrated, int8_dot)
+    use_mmq_prefill_default(vendor_id, integrated, int8_dot, has_fp16)
 }
 
-fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool) -> bool {
-    vendor_id != 0x1002 || !integrated || int8_dot
+fn use_mmq_prefill_default(vendor_id: u32, integrated: bool, int8_dot: bool, has_fp16: bool) -> bool {
+    !(vendor_id == 0x1002 && !int8_dot && (integrated || has_fp16))
 }
 
 /// Whether the int8 matvec for 2 to 8 tokens takes 4 rows per subgroup (`qmv_q8r.comp`), which reads the activations a
@@ -532,12 +540,15 @@ mod tests {
     }
 
     #[test]
-    fn mmq_prefill_disabled_only_on_amd_apus_without_int8_dot() {
-        assert!(!super::use_mmq_prefill_default(0x1002, true, false));
-        assert!(super::use_mmq_prefill_default(0x1002, true, true));
-        assert!(super::use_mmq_prefill_default(0x1002, false, false));
-        assert!(super::use_mmq_prefill_default(0x8086, true, false));
-        assert!(super::use_mmq_prefill_default(0x10de, false, true));
+    fn mmq_prefill_disabled_only_on_amd_without_int8_dot() {
+        assert!(!super::use_mmq_prefill_default(0x1002, true, false, true));
+        assert!(!super::use_mmq_prefill_default(0x1002, true, false, false));
+        assert!(!super::use_mmq_prefill_default(0x1002, false, false, true));
+        assert!(super::use_mmq_prefill_default(0x1002, false, false, false));
+        assert!(super::use_mmq_prefill_default(0x1002, true, true, true));
+        assert!(super::use_mmq_prefill_default(0x1002, false, true, true));
+        assert!(super::use_mmq_prefill_default(0x8086, true, false, true));
+        assert!(super::use_mmq_prefill_default(0x10de, false, true, true));
     }
 
     #[test]
@@ -567,13 +578,14 @@ mod tests {
             crate::context::ATTN_SCRATCH_BYTES
         );
         assert_eq!(super::attn_scratch_bytes(twelve_gb, true, true), 8 << 20);
-        // Integrated GPUs with a small BIOS UMA aperture keep the full scratch buffers.
-        assert_eq!(super::attn_scratch_bytes(half_gb, false, false), crate::context::ATTN_SCRATCH_BYTES);
+        // Integrated GPUs use a 16 MiB attention scratch (saving BIOS carveout VRAM while keeping split-K intact).
+        assert_eq!(super::attn_scratch_bytes(half_gb, false, false), 16 << 20);
 
-        assert_eq!(super::q8_scratch_bytes(two_gb, true), 16 << 20);
-        assert_eq!(super::q8_scratch_bytes(four_gb, true), 16 << 20);
-        assert_eq!(super::q8_scratch_bytes(twelve_gb, true), super::Q8_SCRATCH_BYTES);
-        assert_eq!(super::q8_scratch_bytes(half_gb, false), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(two_gb, true, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(four_gb, true, true), 16 << 20);
+        assert_eq!(super::q8_scratch_bytes(twelve_gb, true, true), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(half_gb, false, true), super::Q8_SCRATCH_BYTES);
+        assert_eq!(super::q8_scratch_bytes(half_gb, false, false), 8 << 20);
 
         assert_eq!(super::staging_size(two_gb, true, false), 16 << 20);
         assert_eq!(super::staging_size(four_gb, true, false), 16 << 20);

@@ -729,15 +729,22 @@ impl VkContext {
                     p13.min_subgroup_size <= 32,
                 )
             };
+            let has_int16 = instance.get_physical_device_features(phys).shader_int16 != 0;
+            let has_fp16 = {
+                let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
+                let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
+                instance.get_physical_device_features2(phys, &mut avail2);
+                avail12.shader_float16 != 0
+            };
             let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
             let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
-            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
+            let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot, has_fp16);
             let row_tiles = crate::select::row_tiles(radv, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
             // Scale down scratch and staging buffers on low-VRAM (<=4 GiB) discrete GPUs and integrated GPUs.
             let discrete = chosen.info.discrete;
             let attn_scratch_bytes = crate::select::attn_scratch_bytes(vram_bytes, discrete, light);
-            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes, discrete);
+            let q8_scratch_bytes = crate::select::q8_scratch_bytes(vram_bytes, discrete, use_mmq_prefill);
             let staging_size = crate::select::staging_size(vram_bytes, discrete, light);
             let mem_props = instance.get_physical_device_memory_properties(phys);
 
@@ -765,13 +772,6 @@ impl VkContext {
                 pd_props.max_push_descriptors >= 16
             } else {
                 false
-            };
-            let has_int16 = instance.get_physical_device_features(phys).shader_int16 != 0;
-            let has_fp16 = {
-                let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
-                let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
-                instance.get_physical_device_features2(phys, &mut avail2);
-                avail12.shader_float16 != 0
             };
             let coopmat_k = has_fp16
                 .then(|| crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name))
