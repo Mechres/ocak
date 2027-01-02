@@ -225,7 +225,7 @@ Decided against, or not possible here, with the reason:
 How each was built, what it was checked against, and what is missing:
 
 - **Vision (Qwen3-VL, Qwen3.5 family, Qwen4)**: image requests draft with the MTP head (warmed from the text after the last image; Qwen4: 82% of drafts accepted on a chart question against 87% on text), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
-  64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See [VISION-PLAN.md](VISION-PLAN.md).
+  64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See [history/vision.md](history/vision.md).
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
   projectors, checked against llama.cpp `llama-mtmd-debug` to 0.005-0.03 % of the checksum) and `vision_gemma_vk.rs`
   (the transformer blocks on Vulkan; patch embedding, pooling and projection stay on the CPU). Image tokens take plain
@@ -279,7 +279,7 @@ How each was built, what it was checked against, and what is missing:
   omni mode (nothing between the pictures, no picture numbers); a test holds positions computed with OpenBMB's `mrope_canvas.py`.
 - **MiniCPM-o 5.5's speech output**: `audio/minicpmo/` (text and hidden states to speech codes, codes to audio; CPU). `GenRequest::hiddens`
   hands out every token of a reply with its hidden state, and `ocak-server/src/voice.rs` speaks them in pieces of ten while the
-  text is still being written. [PLAN-minicpmo-speech.md](PLAN-minicpmo-speech.md) has the numbers and what is missing.
+  text is still being written. [history/minicpmo-speech.md](history/minicpmo-speech.md) has the numbers and what is missing.
 - **MiniCPM-o 5.5's live conversation**: `engine/live.rs` and `ocak-server/src/routes/realtime.rs`, with tests on a fake backend that notices
   a wrong position or recurrent state. The WebSocket is axum's (`tungstenite`).
 - **Text encoders (`bert`, `nomic-bert`)**: `text_encoder.rs` on the matrix products of `audio/conv.rs`, and the WordPiece and
@@ -437,6 +437,6 @@ How each was built, what it was checked against, and what is missing:
   query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see above). On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
-- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see [COMPATIBILITY.md](COMPATIBILITY.md))**: Phi-3, OLMo 2,
+- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see [history/compatibility-sweep.md](history/compatibility-sweep.md))**: Phi-3, OLMo 2,
   and Gemma 2 all run on Vulkan, HIP and CPU. Attention logit soft-capping runs in all attention kernels on both Vulkan (including flash prefill `attention_prefill.comp`) and HIP (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).

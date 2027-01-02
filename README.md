@@ -202,6 +202,7 @@ Ocak is written from scratch in Rust and does not build on llama.cpp.
 | [docs/COMPARISON.md](docs/COMPARISON.md) | End-to-end comparison with llama.cpp (both commit ids, method, results) |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Building, testing, GPU checks before pushing, CI |
 | [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Performance work log: what was tried, what helped, what did not |
+| [docs/history/](docs/history/README.md) | Finished plans and older work logs |
 
 ## Community
 

@@ -2,7 +2,7 @@
 
 Status: done, kept as the record of how image input was built. The sections up to "Order of work" describe the plan as
 it was written, not today's code. Since then Gemma 3 / 4, Qwen4, the Qwen3.5 family, Muse Glimmer and Inkling-2-Mini / Neutrino-2 were added;
-[MODELS.md](MODELS.md) and [SERVER.md](SERVER.md) say what works where.
+[MODELS.md](../MODELS.md) and [SERVER.md](../SERVER.md) say what works where.
 
 ## What already exists (reuse)
 

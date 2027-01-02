@@ -1,7 +1,7 @@
 # Speech output of MiniCPM-o 5.5
 
 State of 2026-12-31: the whole way from text tokens with hidden states to 24 kHz audio works on
-the CPU and matches the reference in numbers, and `ocakd` speaks chat replies with it (`modalities`, see [SERVER.md](SERVER.md)). On a laptop (Ryzen 5
+the CPU and matches the reference in numbers, and `ocakd` speaks chat replies with it (`modalities`, see [SERVER.md](../SERVER.md)). On a laptop (Ryzen 5
 5500U) `SpeechOutput::load_fast` makes **1.5 s of speech per second of computing**, with the first audio after 0.75 s. It uses
 8-bit matrices, which are less exact. `SpeechOutput::load`, with the matrices of the files, makes 0.85 s.
 

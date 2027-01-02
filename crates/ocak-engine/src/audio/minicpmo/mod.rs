@@ -2,7 +2,7 @@
 //! states behind it, into speech codes (25 per second), and `token2wav` turns the codes into 24 kHz audio with a ready-made
 //! voice. Everything runs on the CPU, piece by piece, so that the speech can start before the text is complete.
 //!
-//! Checked against OpenBMB's `modeling_minicpmo.py` and the `stepaudio2` package; see docs/PLAN-minicpmo-speech.md.
+//! Checked against OpenBMB's `modeling_minicpmo.py` and the `stepaudio2` package; see docs/history/minicpmo-speech.md.
 
 mod encoder;
 mod flow;
