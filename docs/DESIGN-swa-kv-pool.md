@@ -1,5 +1,7 @@
 # SWA KV pool (Gemma 3 / Gemma 4)
 
+Other sliding-window models (Muse Glimmer, gpt-oss, ...) use the same pool today.
+
 Status: implemented on Vulkan and HIP (Gemma 3 4B, Gemma 4 12B verified at 31k tokens on both). Decisions: sliding-window prefix reuse via retained ring leases with a
 recompute fallback; Vulkan first, default on, `OCAK_SWA_POOL=0` as the escape hatch; HIP follows with the
 same plumbing.

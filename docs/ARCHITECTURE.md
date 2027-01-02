@@ -39,7 +39,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | `VkExec` | `llama`, `phi3`, `granite`, `granitemoe`, `olmo2`, `gemma2`, `gemma3`, `gemma4`, `diffusion-gemma`, `lfm2moe`, `spark2_5`, `qwen2`, `qwen3`, `qwen3moe`, `mellum`, `hunyuan-dense`, `hy_v3`, `smollm3`, `qwen2vl`, `qwen3vl`, `qwen35`, `qwen35moe`, `glm4`, `glm4moe`, `mistral3`, `dream`, `minicpm5_moe`, `bienenelfe1`, `muse-glimmer`, `nanbeige`, `gpt-oss`, `lfm2`, `lfm3`, `flint`, `aion`, `sensenova_loop` | Vulkan |
 | `Qwen4VkExec` | `qwen4exp` | Vulkan (dense layers and routed experts on the GPU; experts split between VRAM and host-visible memory) |
-| `Qwen4HipExec` | `qwen4exp` | HIP (initial native ROCm executor) |
+| `Qwen4HipExec` | `qwen4exp` | HIP (experimental; any context length, text only, see [QWEN4-HIP.md](QWEN4-HIP.md)) |
 | `Qwen4Exec` | `qwen4exp` | CPU (reference, also the fallback for layers whose experts fit nowhere) |
 | `NemotronHVkExec`, `NemotronHCpuExec` | `nemotron_h_moe`, `nemotron_h`, `granitehybrid` | Vulkan (VRAM + GTT + CPU experts, Mamba-2 rollback) / CPU reference |
 | `NemoChonkVkExec`, `NemoChonkCpuExec` | `nemochonk` | Vulkan (3-tier VRAM + GTT + parallel CPU-mmap experts) / CPU reference |
@@ -55,7 +55,8 @@ The Qwen3-ASR speech model combines an audio encoder (`qwen3a`) with a `qwen3vl`
 by `VkExec`.
 
 Beside the text executors: image encoders (`vision*.rs`; CPU, and on Vulkan where there is a `*_vk.rs`), speech input and
-output (`audio/`: Whisper, Parakeet, Cohere Transcribe, Qwen3-ASR, Gemma 4's audio encoder, Kokoro), embedding and
+output (`audio/`: Whisper, Parakeet, Cohere Transcribe, Qwen3-ASR, Gemma 4's audio encoder, Kokoro, and MiniCPM-o's hearing and voice in `audio/minicpmo/`), MiniCPM-o's live
+conversation (`engine/live.rs`), embedding and
 reranking models of the BERT family (`text_encoder.rs`, CPU) and decision models (`decision.rs`). Sliding-window models take
 their KV rings from a pool (`swa_pool.rs`, see [DESIGN-swa-kv-pool.md](DESIGN-swa-kv-pool.md)).
 
@@ -80,8 +81,9 @@ rejected at load on Vulkan). Attention uses flash-attention style
 kernels for prefill and split-K kernels for decode, where workgroups split the context and a
 grouped-query variant reads each K/V row once for all query heads that share it.
 
-Kernels assume subgroups of at least 32 lanes. On drivers that could run them narrower
-(Intel), every pipeline is pinned to 32 lanes; on AMD only the prefill matmuls are, because they
+Most kernels assume subgroups of at least 32 lanes. On drivers that could run them narrower
+(Intel), pipelines are pinned to 32 lanes, except for the 16-lane builds of prompt attention and DeltaNet and the
+tiled matmuls on integrated GPUs (see [CONFIGURATION.md](CONFIGURATION.md#profiling-and-debugging)); on AMD only the prefill matmuls are, because they
 measured faster at wave32 while the matvecs are faster at RADV's default.
 
 ## KV cache and prefix reuse
@@ -132,7 +134,7 @@ recurrent layers, the state after each drafted token is snapshotted so rejected 
 rolled back.
 
 Models with a sibling DFlash / DFlash-2 block-diffusion drafter (`dflash-*.gguf` for Muse Glimmer 1.5 30B,
-`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) use lossless greedy verification and exact rejection sampling at
+`LFM3-1.7B-DFlash2-*.gguf` for LFM3 1.7B) or a DSpark one (`<model>-DSpark*.gguf`, MiniCPM5 15B) use lossless greedy verification and exact rejection sampling at
 `temperature > 0`, and dense models that spill to host memory can also use a small same-family draft model
 (`OCAK_DRAFT_MODEL`). On LFM3 the verify also keeps the short-conv state after every token for the rollback, and drafts
 are short (7 tokens, ended early where the drafter is unsure): its plain steps are so fast that verifying unlikely
@@ -164,7 +166,7 @@ another sequence state, the request waits for a running one to finish. Qwen4 (`q
 same way, but its KV and sparse-indexer caches are per-layer contiguous buffers rather than engine pages, so each
 sequence owns a whole cache set (KV, indexer keys, DeltaNet states, PLE history, token history) that grows on its own
 from 2k tokens; loading and saving a slot swaps buffer handles instead of copying. Nemotron-H, NemoChonk, Dory, ZAYA1,
-GigaChat 4, Raon-1, Ling 3.0, Inkling-2-Mini and Neutrino-2 batch on Vulkan too (`seq_store.rs`: per-sequence buffers, also swapped by handle).
+GigaChat 4, Raon-1, Ling 3.0, Granite 4.0-H, Inkling-2-Mini and Neutrino-2 batch on Vulkan too (`seq_store.rs`: per-sequence buffers, also swapped by handle).
 With experts in host memory Inkling steps its sequences one after another, each through the VRAM expert caches.
 Xing and `deepseek2` process one request at a time.
 
@@ -180,7 +182,13 @@ and Inkling read them from the model file (`expert_disk.rs`, `OCAK_EXPERT_DISK_C
 the rest is read when a token needs it. The CPU has to know the routed experts first, so each such layer cuts the command
 buffer in two (`Recorder::flush`). Prompt batches of 512 rows or more read whole layers, one ahead of the GPU; each batch
 reads the whole file once, so the plan gives up a little expert cache for 2048-row batches. The experts a prompt used most
-stay in RAM for the answer.
+stay in RAM for the answer. Qwen4 and NemoChonk have a store of their own with the same switch (`disk_expert_store.rs`), which
+can also read from a file with the experts alone (`ocak split-experts`).
+
+The KV cache of a long Qwen4 conversation can leave VRAM too: a bank of pages stays there, the rest lies in host memory or, if
+asked for, in temporary files on the SSD (`OCAK_RBA_KV`, `OCAK_RBA_COLD`, `rba_nvme.rs`).
+
+With `--gpus` the layers of one model are divided over several cards (`split.rs`, see [DESIGN-multi-gpu.md](DESIGN-multi-gpu.md)).
 
 ## Power management
 

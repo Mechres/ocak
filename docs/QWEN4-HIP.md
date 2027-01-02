@@ -3,21 +3,18 @@
 Native **HIP (ROCm)** execution path for **Qwen4-35B-A3B**, a Mixture-of-Experts LLM, in the
 [Ocak](https://github.com/Mechres/ocak) inference engine.
 
-This project lives on the `qwen4-hip` branch of the `sdav142-arch/ocak-hip` fork and is developed
-for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx1030` via
+The code is part of Ocak (`--backend hip`); it was developed on the `qwen4-hip` branch of the
+`sdav142-arch/ocak-hip` fork, and this file is its work log, so older sections describe older states. It is made for a consumer 12 GB AMD card: **Radeon RX 6700 XT** (`gfx1031`, built as `gfx1030` via
 `HSA_OVERRIDE_GFX_VERSION=10.3.0`), using the `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` model and the
 `Qwen4-35B-A3B-UD-IQ4_XS` model. The goal is to make Qwen4-35B-A3B prefill and decode fast and
 correct on native HIP while keeping the model's VRAM footprint inside the 12 GB budget.
 
-This document collects the project-specific Qwen4 HIP notes that previously lived in `README.md`;
-the repository `README.md` is kept as the upstream Ocak README.
-
-Latest code milestone (2026-12-29): branch fast-forwarded onto the merged upstream master
+State on 2026-12-29 (the newest results are at the end of the file): branch fast-forwarded onto the merged upstream master
 (`08b4479`), then IQ4_XS/Q5_K expert kernels (`9a0ebfd`), gap fixes for staging/cache/Q5_K
-(`cd4a53b`), and rocBLAS FP16 solution tuning (`3df9d61`). See "Today's progress" below and the
+(`cd4a53b`), and rocBLAS FP16 solution tuning (`3df9d61`). See "Progress on 2026-12-29" below and the
 detailed sections at the end.
 
-## Today's progress (2026-12-29)
+## Progress on 2026-12-29
 
 - **Master merge update**: fast-forwarded local `qwen4-hip` to `08b4479` (merged master, including
   upstream fixes for the HIP path, IQ kernel reduction order, `HipBuffer::zero()` wait, and

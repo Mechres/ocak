@@ -87,10 +87,9 @@ built-in renderers. For every other model (Gemma, Phi, DeepSeek, GLM, Mistral, .
 template stored in the GGUF is rendered with minijinja (`raise_exception`, `strftime_now` and
 Python string methods are available). If the template rejects a system message (Gemma 2), the
 system text is merged into the first user turn; a template that does not compile or fails a
-sample render falls back to a plain layout. The BOS token is left out of the rendered text when the
+sample render falls back to a plain layout. Tool definitions are handed to the template when it has a place for them. The BOS token is left out of the rendered text when the
 tokenizer adds it itself. Message content never becomes control tokens: special-token text typed
-by a user (`<|im_end|>`, `</s>`, …) stays plain text. Tool definitions are still folded into the
-messages by the server rather than passed as a `tools` template variable.
+by a user (`<|im_end|>`, `</s>`, …) stays plain text.
 
 **Responses API.** `/v1/responses` turns the request into a chat request, so the rest of this section applies to
 it too, except `n` and `logprobs`. Nothing is stored: send the whole conversation in `input`;
@@ -110,7 +109,7 @@ thinking off. Function tools work, tools that OpenAI runs itself (`web_search`, 
   whole number outside (0.5 to 2.5 allows 0 to 3), and a number with bounds has no exponent.
 
 Other keywords are ignored. An object schema without `properties` accepts any JSON object, or one whose values are as
-`additionalProperties` says (any values where that schema is recursive). A schema using something else (`allOf`, an
+`additionalProperties` says (any values where that schema is recursive). A schema using something else (`allOf` with several schemas, an
 unknown `type`, a `$ref` that recurses too deeply, ...) is rejected with a 400 naming the construct.
 
 **Log-probabilities.** `logprobs: true` with `top_logprobs` (0-20) returns, per generated token, its
@@ -398,7 +397,7 @@ card also stops reading the text prompt of a lone request, after the current chu
 
 **Concurrency.** Up to 8 requests for the same dense or mixture-of-experts model are
 batched into one forward pass per step (continuous batching). The same holds for the hybrid
-models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1, Inkling-2-Mini and Neutrino-2), each sequence needing extra VRAM for its
+models (LFM, Qwen3.5 / 3.8, Qwen4, and on Vulkan Nemotron-H, NemoChonk, Dory, ZAYA1, GigaChat 4, Raon-1, Ling 3.0, Granite 4.0-H, Inkling-2-Mini and Neutrino-2), each sequence needing extra VRAM for its
 recurrent state (~150 MiB on a 27B model; on Qwen4 its own KV and indexer caches too, about 100 MiB at 2k tokens; on Inkling-2-Mini and Neutrino-2 about 130 MiB per 1k tokens, less after the first few thousand); a lone request keeps speculative decoding and prefix
 reuse, and requests that queue up behind a running one are then decoded together (image requests on these models
 always run alone, after the running batch, except on Inkling-2-Mini and Neutrino-2). Xing, GLM-4.7-Flash and the other

@@ -1,6 +1,6 @@
 # Qwen4 (`qwen4exp`) support
 
-Status: Vulkan executor (`qwen4_vk.rs`), CPU reference executor (`qwen4_exec.rs`) and a first HIP one (`qwen4_hip.rs`). Model: Qwen4-35B-A3B (40 layers,
+Status: Vulkan executor (`qwen4_vk.rs`), CPU reference executor (`qwen4_exec.rs`) and a HIP one (`qwen4_hip.rs`, see [QWEN4-HIP.md](QWEN4-HIP.md)). Model: Qwen4-35B-A3B (40 layers,
 2048 wide, 256 experts with 8 routed + 1 shared, 3B active). The GGUF comes from `ggml-org/Qwen4-35B-A3B-GGUF`
 (`ocak pull ggml-org/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-Q4_K_M.gguf`, 33.5 GiB; the machine needs the disk and
 RAM or swap for the memory-mapped file, the 160M-row n-gram table is only touched sparsely).

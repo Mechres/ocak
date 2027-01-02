@@ -208,8 +208,24 @@ Decided against, or not possible here, with the reason:
   on 7 models, same results within rounding: the driver optimizes them itself). The effect on the other shaders is
   not measured with AMD's Windows driver, nor on NVIDIA or Intel. If Windows speeds look low, try running `spirv-opt -O` on
   the shaders in the release build.
+- **Intel and NVIDIA GPUs**: no hardware here, so changes to their kernels are tested by running them on AMD
+  (`OCAK_ATTN_QREG=light`, `OCAK_NO_FDOT2=1`, `OCAK_VK_SHARED_MAX`) or on lavapipe (16-lane subgroups), and on real cards by users. HIP is AMD-only.
+- **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
+  on those targets (`prelude::portable_for_rdna3`). Run on an RX 9060 XT (gfx1200); never run on RDNA3 or gfx1201.
+- **Vulkan memory sub-allocation** (suggested in a review): not done. The largest models here have ~1000 tensors, so
+  ~1100 `vkAllocateMemory` calls against a driver limit of 4096 (NVIDIA, AMD and Intel all report at least that),
+  and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a
+  model unloads (blocks referenced weakly, tails wasted), which costs about what it saves. Revisit if a model with
+  more than ~3000 tensors shows up.
+- **Vulkan `VkContext::begin`**: the engine uses `try_begin` and returns an error on a lost device; the
+  panicking `begin` remains for tests.
+
+## Notes on models and features
+
+How each was built, what it was checked against, and what is missing:
+
 - **Vision (Qwen3-VL, Qwen3.5 family, Qwen4)**: image requests draft with the MTP head (warmed from the text after the last image; Qwen4: 82% of drafts accepted on a chart question against 87% on text), prompt-lookup speculation and slot batching work, and the GPU vision encoder is built for
-  64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See docs/VISION-PLAN.md.
+  64- and 72-wide attention heads (Qwen3-VL 2B/4B and 8B; other widths fall back to the CPU encoder). See [VISION-PLAN.md](VISION-PLAN.md).
 - **Vision (Gemma 3 / Gemma 4)**: `vision_gemma.rs` (CPU reference for the `gemma4v`, `gemma4uv` and `gemma3`
   projectors, checked against llama.cpp `llama-mtmd-debug` to 0.005-0.03 % of the checksum) and `vision_gemma_vk.rs`
   (the transformer blocks on Vulkan; patch embedding, pooling and projection stay on the CPU). Image tokens take plain
@@ -398,7 +414,7 @@ Decided against, or not possible here, with the reason:
   global heads use `attention.comp` built with `NJ=8` (the plain attention kernel with 8 register slots per lane, one workgroup
   per head and token). The attention scale 1.0 is folded into the query-norm weights at load. Verified against
   llama.cpp (logit cosine > 0.9987, greedy text, tokenizer incl. the new `gemma4` BPE, sliding window past 512
-  tokens). Image and audio input work (see the Gemma vision and audio entries below).
+  tokens). Image and audio input work (see the Gemma vision and audio entries above).
   26B-A4B (MoE: a dense MLP next to 128 fused gate|up experts, scaled-norm router, per-expert output scales) uses
   the Qwen3-MoE expert machinery on Vulkan and HIP (experts of the last N layers in host memory, grouped matmuls / expert caches):
   ~33 tok/s decode on Vulkan on the 12 GB card, same greedy text as llama.cpp up to near-ties; it needs Q5_1 (added to the
@@ -418,20 +434,9 @@ Decided against, or not possible here, with the reason:
   matvecs, about 40 dispatches per layer). Bienenelfe-1.1 has the same architecture but was not run here.
 - **Gemma 3**: 1B and 4B are verified against llama.cpp (greedy text, logits, sliding window past 1024 tokens,
   tokenizer, chat template). 27B is supported too (its query scale `1/sqrt(n_embd/n_head)` is folded into the
-  query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see below). On HIP prompt-lookup drafts are off for
+  query-norm weights at load; ~3.5 tok/s here with half the weights in host memory); the 4B+ models take images (see above). On HIP prompt-lookup drafts are off for
   models with post-norms (Gemma, LFM3): the decode path fuses post-norm + residual + norm + Q8 quantize and the
   batched verify pass does not reproduce it bit for bit, so drafts would not be lossless. Vulkan has no such gap.
-- **Intel and NVIDIA GPUs**: no hardware here, so changes to their kernels are tested by running them on AMD
-  (`OCAK_ATTN_QREG=light`, `OCAK_NO_FDOT2=1`, `OCAK_VK_SHARED_MAX`) or on lavapipe (16-lane subgroups), and on real cards by users. HIP is AMD-only.
-- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see docs/COMPATIBILITY.md)**: Phi-3, OLMo 2,
+- **Phi-3, OLMo 2, Gemma 2 (added 2026-12-02, see [COMPATIBILITY.md](COMPATIBILITY.md))**: Phi-3, OLMo 2,
   and Gemma 2 all run on Vulkan, HIP and CPU. Attention logit soft-capping runs in all attention kernels on both Vulkan (including flash prefill `attention_prefill.comp`) and HIP (split-K, flash prefill, plain, and slots). Gemma 2 27B is rejected (its query scale cannot be folded into QK-norm weights
   because Gemma 2 has no QK-norm).
-- **HIP on RDNA3 / RDNA4**: all kernel modules compile for gfx1100 and gfx1201 through a source rewrite applied only
-  on those targets (`prelude::portable_for_rdna3`). Run on an RX 9060 XT (gfx1200); never run on RDNA3 or gfx1201.
-- **Vulkan memory sub-allocation** (suggested in a review): not done. The largest models here have ~1000 tensors, so
-  ~1100 `vkAllocateMemory` calls against a driver limit of 4096 (NVIDIA, AMD and Intel all report at least that),
-  and per-allocation padding is a fraction of a percent of VRAM. A sub-allocator also has to give blocks back when a
-  model unloads (blocks referenced weakly, tails wasted), which costs about what it saves. Revisit if a model with
-  more than ~3000 tensors shows up.
-- **Vulkan `VkContext::begin`**: the engine uses `try_begin` and returns an error on a lost device; the
-  panicking `begin` remains for tests.

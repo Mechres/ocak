@@ -143,8 +143,8 @@ block; a step takes 290 to 340 ms, 450 ms after an 11,400-token prompt, which wa
 | Inkling-2-Mini Q4_K_XL | 465 | 38 | |
 
 Note: Models whose weights exceed free VRAM on HIP (`Ornith-1.5-9B`, `Qwen3.8-27B`)
-or architectures without a HIP path yet automatically fall back to Vulkan (`qwen4exp` gained an
-initial native HIP executor after this snapshot; see issue #12 for status).
+or architectures without a HIP path automatically fall back to Vulkan. Qwen4 has a HIP path
+since this snapshot, with its numbers in [QWEN4-HIP.md](QWEN4-HIP.md).
 Vulkan is faster for most models and remains the default; HIP is faster for short prompts on some
 dense models (and for `MiniCPM5-15B-A2.5B` when Vulkan spills experts).
 
@@ -180,7 +180,7 @@ cosine 0.9998 / 0.9998 / 0.9719 / 0.9997 over the 25/50/75/100% prefixes, top-1 
 four. The experimental Windows HIP path loads on `gfx1012` too (`ocak hw` reports the ROCm DLLs
 without any `OCAK_HIP_DIR` setup): Qwen3-1.7B decodes at ~39 tok/s, and greedy text matches the
 CPU backend up to near-ties — but `ocak kv-probe --backend hip` intermittently returns NaN
-logits on this card (reproduced twice, a different prefix each time), filed separately.
+logits on this card (reproduced twice, a different prefix each time). That is issue #172, still open: use Vulkan on RDNA 1.
 
 ## Windows 11 (community)
 

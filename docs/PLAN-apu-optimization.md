@@ -1,5 +1,7 @@
 # APU Speed & Large-Model Optimization Plan
 
+Status: done and merged on 2026-12-23, kept as a record. The ideas at the end are open.
+
 Target hardware used for development & measurement:
 - **AMD Ryzen 5 5500U** (6C/12T Zen 2, AVX2/FMA) + **Radeon Vega 7** (`RADV RENOIR`, 7 CUs, GCN 5, `subgroup=64`, ~38 GB/s dual-channel DDR4-3200)
 - **11.0 GiB RAM**, 512 MiB BIOS UMA carveout, 8.0 GiB GTT, CachyOS / KDE Plasma Wayland

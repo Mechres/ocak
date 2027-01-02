@@ -1,5 +1,7 @@
 # Architecture compatibility sweep (2026-12-02)
 
+A record of one test day, with later additions. [MODELS.md](MODELS.md) lists what is supported today.
+
 Small Q4_K_M GGUFs, greedy decoding, prompt `The three laws of thermodynamics are`, Ocak on Vulkan
 (RX 6700 XT) against `llama-completion` from a local llama.cpp build.
 
