@@ -45,6 +45,10 @@ read. Gemma 4 12B costs about 193 KB/token (about 184 KB of it SWA) and is cappe
      tokens, of the entry's end): prefill continues from `k`, and the shared global pages come from the radix
      tree. This is the multi-turn chat / regenerate case, and it is exact because the ring was written during
      the original full pass.
+   - *Long answers (Vulkan).* An answer that gets long overwrites the window before the end of its prompt. Just before
+     that, the ring is copied once to another lease (`SwaLeases::ring_for_prompt`), so that the same prompt, or one with
+     another question at its end, still resumes. There is one copy at a time. It takes one lease, so one older sequence
+     fewer is kept (none fewer with two leases); prompts of up to 512 tokens get none.
    - *No adoptable lease: no reuse.* The sequence takes a fresh lease and prefills from position 0. A
      "recompute only the last window" fallback was rejected: a sliding-window layer's keys at position `t`
      depend on earlier positions through every layer below it, so a tail recomputed from a truncated start does

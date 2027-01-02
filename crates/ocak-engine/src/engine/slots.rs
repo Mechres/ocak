@@ -751,6 +751,9 @@ impl NativeEngine {
                 s.end(FinishReason::Length, i, &mut on_token);
                 continue;
             }
+            if s.cache_keys.is_empty() {
+                self.keep_prompt_ring(s.swa_lease, &s.tokens, s.prompt_len);
+            }
             need_fwd.push(i);
         }
 

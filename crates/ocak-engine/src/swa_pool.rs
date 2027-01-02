@@ -149,6 +149,10 @@ pub struct SwaLeases {
     /// when a speculative verify wrote drafts that were rejected, or when the ring was adopted from a longer sequence:
     /// their keys overwrote ring slots all the same.
     written: Vec<usize>,
+    /// Per lease, whether `ring_for_prompt` was done for the sequence that has it.
+    prompt_kept: Vec<bool>,
+    /// The lease `ring_for_prompt` gave last, until another sequence takes it.
+    prompt_ring: Option<usize>,
 }
 
 impl SwaLeases {
@@ -157,14 +161,52 @@ impl SwaLeases {
             free: (0..n_leases).rev().collect(),
             retained: VecDeque::new(),
             written: vec![0; n_leases],
+            prompt_kept: vec![false; n_leases],
+            prompt_ring: None,
         }
     }
 
     /// A lease for a new sequence: a free one, else the oldest retained one. `None` when all are in use.
     pub fn acquire(&mut self) -> Option<usize> {
         let lease = self.free.pop().or_else(|| self.retained.pop_front().map(|r| r.lease))?;
-        self.written[lease] = 0;
+        self.start(lease);
         Some(lease)
+    }
+
+    /// `lease` goes to another sequence.
+    fn start(&mut self, lease: usize) {
+        self.written[lease] = 0;
+        self.prompt_kept[lease] = false;
+        self.prompt_ring = self.prompt_ring.filter(|&l| l != lease);
+    }
+
+    /// A lease to copy the ring of `lease` to, once per sequence, before its answer overwrites the window before the end of
+    /// `prompt`: without it the same prompt, or one with another question at its end, would start from scratch. `written`:
+    /// one past the last position in the ring. Answers that take less than a quarter of the ring's spare room need no copy,
+    /// and the other three quarters are how far before its end the prompt may change. A prompt of up to `SWA_CHUNK` tokens
+    /// gets none. There is one copy at a time. It takes one lease, so one older sequence fewer is kept (none fewer when
+    /// there are only `MIN_LEASES`).
+    pub fn ring_for_prompt(&mut self, plan: &SwaPlan, lease: usize, prompt: &[u32], written: usize) -> Option<usize> {
+        let spare = (plan.ring_pages * PAGE_TOKENS).saturating_sub(plan.window);
+        let k = prompt.len().saturating_sub(1) / PAGE_TOKENS * PAGE_TOKENS;
+        if self.prompt_kept[lease] || k < SWA_CHUNK || written < prompt.len() + spare / 4 {
+            return None;
+        }
+        self.prompt_kept[lease] = true;
+        // An adopted ring may have been written further than this sequence goes.
+        let written = written.max(self.written[lease]);
+        if !ring_holds_window(plan, written, k) {
+            return None;
+        }
+        let to = match self.retained.iter().position(|r| Some(r.lease) == self.prompt_ring) {
+            Some(i) => self.retained.remove(i)?.lease,
+            None if plan.n_leases > MIN_LEASES => self.acquire()?,
+            None => self.free.pop()?,
+        };
+        self.start(to);
+        self.written[to] = written;
+        self.prompt_ring = Some(to);
+        Some(to)
     }
 
     pub fn release(&mut self, lease: usize) {
@@ -194,18 +236,48 @@ impl SwaLeases {
     /// `adopt`, also returning the tokens the ring holds, so a caller that fails before writing to it can `retain` it
     /// again unchanged.
     pub fn adopt_keeping(&mut self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<(usize, usize, Vec<u32>)> {
-        let mut best: Option<(usize, usize)> = None; // (index, resume)
+        let (i, k) = self.best(plan, tokens, matched_pages, true)?;
+        if Some(self.retained[i].lease) == self.prompt_ring {
+            // Without the copy, `tokens` may have taken over another ring, which would be gone now: it is the first to make
+            // room, so that in the long run the copies do not cost more than the lease they take.
+            let other = self.best(plan, tokens, matched_pages, false);
+            let copy = self.retained.remove(i)?;
+            if let Some(o) = other.and_then(|(j, _)| self.retained.remove(if j > i { j - 1 } else { j })) {
+                self.retained.push_front(o);
+            }
+            self.prompt_ring = None;
+            self.prompt_kept[copy.lease] = false;
+            return Some((copy.lease, k, copy.tokens));
+        }
+        let r = self.retained.remove(i)?;
+        self.prompt_kept[r.lease] = false;
+        Some((r.lease, k, r.tokens))
+    }
+
+    /// Where `adopt` would resume.
+    pub fn resume(&self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize) -> Option<usize> {
+        self.best(plan, tokens, matched_pages, true).map(|(_, k)| k)
+    }
+
+    /// The retained ring (its index) that `tokens` can go on from the furthest, and where; the copy of a prompt only with
+    /// `copy_too`.
+    fn best(&self, plan: &SwaPlan, tokens: &[u32], matched_pages: usize, copy_too: bool) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize, bool)> = None;
         for (i, r) in self.retained.iter().enumerate() {
             let Some(k) = resume_at(plan, &r.tokens, self.written[r.lease], tokens, matched_pages) else {
                 continue;
             };
-            if best.is_none_or(|(_, bk)| k > bk) {
-                best = Some((i, k));
+            let copy = Some(r.lease) == self.prompt_ring;
+            // The copy of a prompt is not given up for a shorter part of it than what is then lost, nor when a sequence's
+            // own ring does as well.
+            if copy && (!copy_too || 2 * k < r.tokens.len()) {
+                continue;
+            }
+            if best.is_none_or(|(_, bk, bcopy)| k > bk || (k == bk && bcopy && !copy)) {
+                best = Some((i, k, copy));
             }
         }
-        let (i, k) = best?;
-        let r = self.retained.remove(i)?;
-        Some((r.lease, k, r.tokens))
+        best.map(|(i, k, _)| (i, k))
     }
 
     pub fn n_retained(&self) -> usize {
@@ -287,6 +359,249 @@ mod tests {
         assert_eq!(p.page_runs(0, 2, &[7, 8]), [(2 * p.ring_pages as u32, p.ring_pages)]);
         assert_eq!(p.page_runs(1, 2, &[4, 5, 6, 9, 3, 2]), [(4, 3), (9, 1), (3, 1), (2, 1)]);
         assert!(p.page_runs(1, 2, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_long_answer_leaves_the_end_of_the_prompt_in_a_ring_of_its_own() {
+        let p = plan();
+        let mut l = SwaLeases::new(p.n_leases);
+        let seq: Vec<u32> = (0..9000).collect();
+        let (prompt, k) = (&seq[..5000], 4992);
+        // The answers of a sequence in lease `a`, a token at a time; returns the copies and how long the answer was then.
+        let answer = |l: &mut SwaLeases, a: usize, end: usize| {
+            let mut copies = Vec::new();
+            for n in prompt.len()..end {
+                if let Some(to) = l.ring_for_prompt(&p, a, prompt, n + 16) {
+                    l.retain_written(to, prompt.to_vec(), n + 16);
+                    copies.push((to, n - prompt.len()));
+                }
+            }
+            copies
+        };
+        // Another question at the end of the same text.
+        let other: Vec<u32> = (0..4700).chain(20_000..20_300).collect();
+
+        let a = l.acquire().unwrap();
+        assert_eq!(answer(&mut l, a, 5100), []);
+        l.retain(a, seq[..5100].to_vec());
+        let (a, at) = l.adopt(&p, prompt, 312).unwrap();
+        assert_eq!(at, k);
+        let copies = answer(&mut l, a, 7000);
+        let (to, after) = copies[0];
+        assert!(copies.len() == 1 && to != a && after == 120, "{copies:?}");
+        l.retain(a, seq[..7000].to_vec());
+        // The same prompt again finds the copy, and so does the other question; a prompt that goes on from the answer
+        // finds the sequence itself.
+        let (t, at, held) = l.adopt_keeping(&p, &other, 312).unwrap();
+        assert_eq!((t, at), (to, 4688));
+        l.retain(t, held);
+        let (t, at) = l.adopt(&p, prompt, 312).unwrap();
+        assert_eq!((t, at), (to, k));
+        assert_eq!(l.adopt(&p, &seq[..8000], 437).unwrap(), (a, 6992));
+        // The ring of `t` was written up to 5136: its next copy may not promise more than it holds.
+        assert_eq!(l.written[t], 5136);
+        let held = l.ring_for_prompt(&p, t, &seq[..4993], 5130).unwrap();
+        assert_eq!(l.written[held], 5136);
+    }
+
+    #[test]
+    fn a_prompt_copy_is_not_given_up_for_a_short_common_start() {
+        let p = plan();
+        let mut l = SwaLeases::new(p.n_leases);
+        // Two answers at the same time, to prompts with the same first 144 tokens: the copy is the one of the second.
+        let seq = |c: u32| -> Vec<u32> { (0..144).chain((0..3000).map(|t| t + c * 10_000)).collect() };
+        let (one, two) = (seq(1), seq(2));
+        let (a, b) = (l.acquire().unwrap(), l.acquire().unwrap());
+        for (lease, s) in [(a, &one), (b, &two)] {
+            let to = l.ring_for_prompt(&p, lease, &s[..1776], 1950).unwrap();
+            l.retain_written(to, s[..1776].to_vec(), 1950);
+        }
+        l.retain(a, one.clone());
+        l.retain(b, two.clone());
+        assert_eq!(l.adopt(&p, &one[..1776], 110), None);
+        assert_eq!(l.adopt(&p, &two[..1776], 110).unwrap().1, 1760);
+    }
+
+    #[test]
+    fn one_chat_with_prompt_copies_keeps_at_most_one_older_sequence_fewer() {
+        // Four older sequences, then turns of one chat; returns how many of the four are left and where each turn resumed.
+        let run = |p: &SwaPlan, copies: bool, answer: usize, sent_back: Option<usize>| {
+            let mut next = 0u32;
+            let mut text = |n: usize| -> Vec<u32> {
+                next += n as u32;
+                (next - n as u32..next).collect()
+            };
+            let mut l = SwaLeases::new(p.n_leases);
+            for _ in 0..4 {
+                let (a, t) = (l.acquire().unwrap(), text(3000));
+                l.retain(a, t);
+            }
+            let old = 4 * 3000;
+            let mut prompt = text(3000);
+            let mut turns = Vec::new();
+            for _ in 0..8 {
+                let (a, k) = l.adopt(p, &prompt, usize::MAX).unwrap_or_else(|| (l.acquire().unwrap(), 0));
+                let reply = text(answer);
+                for n in 0..answer {
+                    let written = prompt.len() + n + 16;
+                    if let Some(to) = copies.then(|| l.ring_for_prompt(p, a, &prompt, written)).flatten() {
+                        l.retain_written(to, prompt.clone(), written);
+                    }
+                }
+                l.retain(a, prompt.iter().chain(&reply).copied().collect());
+                assert_eq!(l.free.len() + l.n_retained(), p.n_leases);
+                turns.push((l.retained().filter(|r| r.1[0] < old).count(), k));
+                if let Some(n) = sent_back {
+                    // A chat: the end of the reply (without its reasoning) and the next question.
+                    prompt.extend(&reply[answer - n.min(answer)..]);
+                    prompt.extend(text(40));
+                }
+            }
+            turns
+        };
+        let small = SwaPlan {
+            window: 128,
+            chunk: 2048,
+            ring_pages: (128usize + 2048).div_ceil(PAGE_TOKENS) + 2,
+            n_leases: 5,
+            layer_swa: vec![true, false],
+        };
+        for p in [&SwaPlan { n_leases: 5, ..plan() }, &small] {
+            for answer in [100, 300, 700, 1500, 3000] {
+                for sent_back in [None, Some(60), Some(usize::MAX)] {
+                    let (with, without) = (run(p, true, answer, sent_back), run(p, false, answer, sent_back));
+                    for (t, (w, o)) in with.iter().zip(&without).enumerate() {
+                        let case = format!(
+                            "window {}, answer {answer}, sent back {sent_back:?}, turn {t}: {w:?} {o:?}",
+                            p.window
+                        );
+                        assert!(w.0 + 1 >= o.0 && w.1 >= o.1, "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_chats_with_prompt_copies_resume_further_more_often_than_less_far() {
+        // The same requests with and without copies: new chats on one of three texts, next turns with or without the
+        // reasoning, and "Regenerate", in a random order. One sequence at most is missing here; rarer orders can miss two.
+        struct Run {
+            l: SwaLeases,
+            copies: bool,
+        }
+        impl Run {
+            fn ask(&mut self, p: &SwaPlan, prompt: &[u32], seq: &[u32]) -> usize {
+                let (a, k) = self
+                    .l
+                    .adopt(p, prompt, usize::MAX)
+                    .unwrap_or_else(|| (self.l.acquire().unwrap(), 0));
+                for n in prompt.len()..if self.copies { seq.len() } else { 0 } {
+                    if let Some(to) = self.l.ring_for_prompt(p, a, prompt, n + 16) {
+                        self.l.retain_written(to, prompt.to_vec(), n + 16);
+                    }
+                }
+                self.l.retain(a, seq.to_vec());
+                assert_eq!(self.l.free.len() + self.l.n_retained(), p.n_leases);
+                k
+            }
+            fn whole(&self) -> Vec<&[u32]> {
+                self.l.retained().filter(|r| Some(r.0) != self.l.prompt_ring).map(|r| r.1).collect()
+            }
+        }
+        let mut seed = 1u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        let mut next = 100_000u32;
+        let mut text = |n: u32| -> Vec<u32> {
+            next += n;
+            (next - n..next).collect()
+        };
+        let (mut further, mut less_far, mut missing) = (0, 0, 0);
+        for n_leases in [2, 3, 5] {
+            let p = SwaPlan { n_leases, ..plan() };
+            for _ in 0..40 {
+                let [mut with, mut without] = [true, false].map(|copies| Run {
+                    l: SwaLeases::new(n_leases),
+                    copies,
+                });
+                // Per chat, its last prompt and where the answer without its reasoning starts, and the whole sequence.
+                let mut chats: Vec<(Vec<u32>, usize, Vec<u32>)> = Vec::new();
+                for _ in 0..25 {
+                    let c = random(chats.len().min(4) as u32 + 1) as usize;
+                    let (at, prompt) = match chats.len().checked_sub(c + 1).map(|i| (i, random(3), &chats[i])) {
+                        Some((i, 0, (prompt, ..))) => (Some(i), prompt.clone()),
+                        Some((i, turn, (prompt, said, seq))) => {
+                            let from = if turn == 1 { *said } else { prompt.len() };
+                            (Some(i), [prompt, &seq[from..], &text(40)].concat())
+                        }
+                        None => {
+                            let doc = random(3) * 10_000;
+                            (None, (doc..doc + 2000 + 500 * random(4)).chain(text(30)).collect())
+                        }
+                    };
+                    let answer = [60, 300, 700, 2500][random(4) as usize];
+                    let seq = [&prompt[..], &text(answer)].concat();
+                    let (k, o) = (with.ask(&p, &prompt, &seq), without.ask(&p, &prompt, &seq));
+                    further += (k > o) as usize;
+                    less_far += (k < o) as usize;
+                    let lost = without.whole().iter().filter(|t| !with.whole().contains(t)).count();
+                    missing = missing.max(lost);
+                    assert!(
+                        lost <= 1 && (n_leases > MIN_LEASES || lost == 0),
+                        "{n_leases} leases: {lost} sequences missing"
+                    );
+                    let chat = (prompt, seq.len() - 50, seq);
+                    match at {
+                        Some(i) => chats[i] = chat,
+                        None => chats.push(chat),
+                    }
+                }
+            }
+        }
+        eprintln!("{further} of 3000 requests resume further, {less_far} less far");
+        assert!(further > 2 * less_far && missing == 1, "{further} {less_far} {missing}");
+    }
+
+    #[test]
+    fn a_short_prompt_gets_no_copy() {
+        let p = plan();
+        let mut l = SwaLeases::new(p.n_leases);
+        let a = l.acquire().unwrap();
+        let prompt: Vec<u32> = (0..SWA_CHUNK as u32).collect();
+        assert_eq!(l.ring_for_prompt(&p, a, &prompt, 1000), None);
+        let prompt: Vec<u32> = (0..SWA_CHUNK as u32 + 1).collect();
+        assert!(l.ring_for_prompt(&p, a, &prompt, 1000).is_some());
+    }
+
+    #[test]
+    fn prompt_copies_cost_one_older_sequence_at_most() {
+        // One conversation after another with long answers: how many of them are still there.
+        let kept = |n_leases: usize| {
+            let p = SwaPlan { n_leases, ..plan() };
+            let mut l = SwaLeases::new(n_leases);
+            for c in 0..9u32 {
+                let seq: Vec<u32> = (0..7000).map(|t| t + c * 10_000).collect();
+                let a = l.acquire().unwrap();
+                if let Some(to) = l.ring_for_prompt(&p, a, &seq[..5000], 5400) {
+                    assert_ne!(to, a);
+                    l.retain_written(to, seq[..5000].to_vec(), 5400);
+                }
+                l.retain(a, seq);
+            }
+            assert!(l.free.is_empty() && l.retained().all(|(lease, ..)| lease < n_leases));
+            let (whole, copies): (Vec<_>, Vec<_>) = l.retained().map(|(_, t, _)| (t[0] / 10_000, t.len())).partition(|r| r.1 == 7000);
+            (
+                whole.iter().map(|r| r.0).collect::<Vec<_>>(),
+                copies.iter().map(|r| r.0).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(kept(5), (vec![8, 7, 6, 5], vec![8]));
+        assert_eq!(kept(3), (vec![8, 7], vec![8]));
+        // With two leases a copy never takes the place of another conversation.
+        assert_eq!(kept(2), (vec![8, 7], vec![]));
     }
 
     #[test]

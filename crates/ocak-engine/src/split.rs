@@ -1351,6 +1351,14 @@ impl<P: Part> Executor for SplitExec<P> {
         self.parts.iter_mut().for_each(|p| p.set_swa_lease(lease));
     }
 
+    fn can_copy_swa_ring(&self) -> bool {
+        self.parts.iter().all(|p| p.can_copy_swa_ring())
+    }
+
+    fn copy_swa_ring(&mut self, from: usize, to: usize) -> Result<(), EngineError> {
+        self.parts.iter_mut().try_for_each(|p| p.copy_swa_ring(from, to))
+    }
+
     fn set_rope_delta(&mut self, delta: i64) -> Result<(), EngineError> {
         self.parts.iter_mut().try_for_each(|p| p.set_rope_delta(delta))
     }
