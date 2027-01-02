@@ -5928,6 +5928,19 @@ pub const INK_ATTN_SPLITS: u32 = 32;
 /// Floats of split-partial scratch the split-K decode attention needs per query head.
 pub const INK_ATTN_PART_FLOATS_PER_HEAD: usize = INK_ATTN_SPLITS as usize * 130;
 
+/// Chunks per missing expert in `moe_cache_fill` (`OCAK_HIP_CACHE_FILL_CHUNKS`, default 4,
+/// clamped to 1..=256). Four chunks keep ~4 blocks per miss over the 40 CUs without extra waves.
+fn cache_fill_chunks() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_HIP_CACHE_FILL_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| (1..=256).contains(v))
+            .unwrap_or(4)
+    })
+}
+
 /// Rows per workgroup (threadIdx.y extent) for `qmvid_q8_iq4_xs_b32`; `OCAK_HIP_QMVID_IQ4XS_ROWS`
 /// overrides (1..=16, default 4: VGPR 46 allows ~20 warps/CU, reached with 4-warp blocks).
 fn qmvid_iq4xs_rows() -> u32 {
@@ -6406,7 +6419,7 @@ impl HipMoeOps {
         b_vec4: u32,
         n_used: u32,
     ) -> Result<(), HipError> {
-        const CHUNKS: u32 = 32;
+        let chunks = cache_fill_chunks();
         let (mut mp, mut sa, mut da, mut sb, mut db) = (
             misses.as_device_ptr(),
             src_a.as_device_ptr(),
@@ -6414,7 +6427,7 @@ impl HipMoeOps {
             src_b.as_device_ptr(),
             dst_b.as_device_ptr(),
         );
-        let (mut av, mut bv, mut nc) = (a_vec4, b_vec4, CHUNKS);
+        let (mut av, mut bv, mut nc) = (a_vec4, b_vec4, chunks);
         let mut params: [*mut c_void; 8] = [
             &mut mp as *mut _ as *mut c_void,
             &mut sa as *mut _ as *mut c_void,
@@ -6425,7 +6438,7 @@ impl HipMoeOps {
             &mut bv as *mut _ as *mut c_void,
             &mut nc as *mut _ as *mut c_void,
         ];
-        unsafe { self.moe_cache_fill.launch(stream, (n_used, CHUNKS, 1), (256, 1, 1), 0, &mut params) }
+        unsafe { self.moe_cache_fill.launch(stream, (n_used, chunks, 1), (256, 1, 1), 0, &mut params) }
     }
 
     /// Single-token MoE top-k softmax + shared-expert SwiGLU+Q8 fused into one launch. Bit-identical

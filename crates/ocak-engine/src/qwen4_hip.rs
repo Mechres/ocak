@@ -782,6 +782,7 @@ fn upload_mat(ctx: &Arc<HipContext>, g: &GgufFile, ti: &TensorInfo) -> Result<Hi
 }
 
 /// Copy of the reference `PleHash` (private there): the n-gram table addressing.
+#[derive(Clone)]
 struct PleHash {
     ngram: usize,
     per_gram: usize,
@@ -790,6 +791,80 @@ struct PleHash {
     multipliers: Vec<u64>,
     offsets: Vec<u64>,
     vocab: Vec<u64>,
+}
+
+fn ple_rows_for(h: &PleHash, toks: &[u32], pos: usize) -> Vec<usize> {
+    let mut ctx = vec![0u64; h.ngram];
+    ctx[0] = toks[pos] as u64;
+    let mut cut = false;
+    for s in 1..h.ngram {
+        let t = if cut || pos < s { None } else { Some(toks[pos - s]) };
+        cut = cut || t.is_none() || t == Some(h.eos);
+        ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
+    }
+    let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
+    for n in 2..=h.ngram {
+        let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
+        for j in 1..n {
+            mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
+        }
+        let base = (n - 2) * h.per_gram;
+        for gi in 0..h.per_gram {
+            let hi = base + gi;
+            rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
+        }
+    }
+    rows
+}
+
+/// Fault the mmap pages for the PLE table rows of tokens `start..start+n` into the page cache.
+fn prefetch_ple_pages(g: &GgufFile, h: &PleHash, info: &TensorInfo, toks: &[u32], start: usize, n: usize) {
+    let rows_per = (h.ngram - 1) * h.per_gram;
+    let mut rows = Vec::with_capacity(n * rows_per);
+    for i in 0..n {
+        rows.extend(ple_rows_for(h, toks, start + i));
+    }
+    let rb = info.ty.row_bytes(info.ne[0] as usize).unwrap_or(0);
+    if rb == 0 {
+        return;
+    }
+    let data = g.tensor_data(info);
+    let len = data.len();
+    rows.par_iter().for_each(|&row| {
+        let off = row.saturating_mul(rb);
+        if off < len {
+            unsafe {
+                let p = data.as_ptr().add(off);
+                std::ptr::read_volatile(p);
+                if rb > 1 {
+                    std::ptr::read_volatile(p.add(rb - 1));
+                }
+            }
+        }
+    });
+}
+
+/// Spawn a background prefetch of the PLE table pages for every chunk after the first, while
+/// the first chunk runs on the GPU: the random mmap rows dominate PLE host time, and later
+/// gathers then hit the page cache.
+fn spawn_ple_prefetch(ex: &Qwen4HipExec, tokens: &[u32], pos0: usize) -> Option<std::thread::JoinHandle<()>> {
+    let on = !std::env::var("OCAK_PLE_PREFETCH").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    if !on || tokens.len() <= ex.batch_max || pos0 > ex.st.toks.len() {
+        return None;
+    }
+    let hash = ex.ple_hash.as_ref()?;
+    let table = ex.ple_table.as_ref()?;
+    let g = Arc::clone(&ex.g);
+    let hash = hash.clone();
+    let info = table.info.clone();
+    let mut hist = Vec::with_capacity(pos0 + tokens.len());
+    hist.extend_from_slice(&ex.st.toks[..pos0]);
+    hist.extend_from_slice(tokens);
+    let start = pos0 + ex.batch_max;
+    let end = pos0 + tokens.len();
+    Some(std::thread::spawn(move || {
+        prefetch_ple_pages(&g, &hash, &info, &hist, start, end - start);
+    }))
 }
 
 /// One hyper-connection mixer's weights on the HIP side. The norm is host-resident (elementwise); the
@@ -3666,28 +3741,7 @@ impl Qwen4HipExec {
 
     /// PLE n-gram table row indices for the token at absolute position `pos` in `toks`.
     fn ple_rows_at(&self, toks: &[u32], pos: usize) -> Vec<usize> {
-        let h = self.ple_hash.as_ref().unwrap();
-        let mut ctx = vec![0u64; h.ngram];
-        ctx[0] = toks[pos] as u64;
-        let mut cut = false;
-        for s in 1..h.ngram {
-            let t = if cut || pos < s { None } else { Some(toks[pos - s]) };
-            cut = cut || t.is_none() || t == Some(h.eos);
-            ctx[s] = if cut { h.eos as u64 } else { t.unwrap() as u64 };
-        }
-        let mut rows = Vec::with_capacity((h.ngram - 1) * h.per_gram);
-        for n in 2..=h.ngram {
-            let mut mixed = ctx[0].wrapping_mul(h.multipliers[0]);
-            for j in 1..n {
-                mixed ^= ctx[j].wrapping_mul(h.multipliers[j]);
-            }
-            let base = (n - 2) * h.per_gram;
-            for gi in 0..h.per_gram {
-                let hi = base + gi;
-                rows.push((mixed % h.vocab[hi] + h.offsets[hi]) as usize);
-            }
-        }
-        rows
+        ple_rows_for(self.ple_hash.as_ref().unwrap(), toks, pos)
     }
 
     fn ple_embedding(&self, toks: &[u32]) -> Vec<f32> {
@@ -10872,11 +10926,15 @@ impl Executor for Qwen4HipExec {
             }
             return Ok(());
         }
+        let mut prefetch = spawn_ple_prefetch(self, tokens, pos0);
         let mut at = 0;
         while at < tokens.len() {
             let end = (at + self.batch_max).min(tokens.len());
             let last = end == tokens.len();
             self.run_batch(&tokens[at..end], pos0 + at, last && out.logits, None)?;
+            if let Some(h) = prefetch.take() {
+                let _ = h.join();
+            }
             at = end;
         }
         Ok(())
@@ -11029,12 +11087,16 @@ impl Executor for Qwen4HipExec {
         let hw = self.hc * self.n_embd;
         let from = total.saturating_sub(tail);
         let mut rows: Vec<Vec<f32>> = vec![Vec::new(); total];
+        let mut prefetch = spawn_ple_prefetch(self, tokens, pos0);
         let mut at = 0;
         while at < total {
             let end = (at + self.batch_max).min(total);
             let last = end == total;
             let collect_from = (end > from).then(|| from.max(at) - at);
             let got = self.run_batch(&tokens[at..end], pos0 + at, last, collect_from)?;
+            if let Some(h) = prefetch.take() {
+                let _ = h.join();
+            }
             if let Some(f) = collect_from {
                 if got.len() == end - from.max(at) {
                     for (i, row) in got.into_iter().enumerate() {
