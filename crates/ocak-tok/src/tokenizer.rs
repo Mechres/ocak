@@ -270,6 +270,8 @@ impl Tokenizer {
             "<|end|>",
             "<|endoftext|>",
             "<|eot_id|>",
+            // Gemma 1 to 3: some files (ggml-org's Gemma 3) only name `<eos>` as the end.
+            "<end_of_turn>",
             "<turn|>",
             "<|tool_response>",
             // Gemma 4 files that name `<turn|>` as the end: the model writes this one after a tool call.
