@@ -2358,7 +2358,8 @@ impl Qwen4HipExec {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .is_some_and(|n| n >= 4);
-        let cache_budget = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB").unwrap_or_else(|| {
+        let cache_override = env_mb("OCAK_QWEN4_EXPERT_CACHE_MB");
+        let mut cache_budget = cache_override.unwrap_or_else(|| {
             if total_vram < (10 << 30) || experts_total.saturating_add(1024 << 20) <= free_vram {
                 return 0;
             }
@@ -2505,6 +2506,24 @@ impl Qwen4HipExec {
                 stage_on = false;
                 arena_budget = cache_budget;
                 set_bytes = 0;
+            }
+        }
+        if cache_override.is_none() && vram_override.is_none() && cache_budget > 0 {
+            // Give VRAM left over below the placed layer count to the expert cache instead of
+            // leaving it idle; the layer placement stays unchanged.
+            let planned: usize = vram_pick
+                .iter()
+                .map(|&il| {
+                    let f = &layers[il].ffn;
+                    (f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes) as usize
+                })
+                .sum();
+            let slack = vram_budget.saturating_sub(planned) & !((1usize << 20) - 1);
+            if slack > 0 {
+                cache_budget = arena_budget + slack;
+                if stage_on {
+                    arena_budget = cache_budget;
+                }
             }
         }
         let want_any = !vram_pick.is_empty() || !gtt_pick.is_empty();
