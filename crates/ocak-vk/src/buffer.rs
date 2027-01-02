@@ -66,6 +66,7 @@ pub struct Buffer {
     pub(crate) buf: vk::Buffer,
     pub(crate) mem: vk::DeviceMemory,
     pub(crate) size: u64,
+    pub(crate) mapped: bool,
 }
 
 impl Buffer {
@@ -113,6 +114,9 @@ impl Drop for Buffer {
         }
         self.ctx.frees.fetch_add(1, Ordering::Release);
         unsafe {
+            if self.mapped {
+                self.ctx.device.unmap_memory(self.mem);
+            }
             self.ctx.device.destroy_buffer(self.buf, None);
             self.ctx.device.free_memory(self.mem, None);
         }

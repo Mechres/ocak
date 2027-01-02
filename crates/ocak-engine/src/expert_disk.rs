@@ -114,7 +114,9 @@ impl DiskIo {
         let in_host: u64 = all.iter().map(|t| t.n_bytes).sum();
         let free = crate::gpu_mem::free_host_visible(ctx).saturating_sub(crate::gpu_mem::host_reserve(1536));
         let ram = ocak_sysfs::amdgpu::host_memory().total_bytes;
-        if in_host == 0 || ctx.is_integrated() || !DiskMode::from_env().wants(in_host, free, ram) {
+        let mode = DiskMode::from_env();
+        let uma_wants = ctx.is_integrated() && mode != DiskMode::Off && in_host > 0;
+        if in_host == 0 || (!uma_wants && (ctx.is_integrated() || !mode.wants(in_host, free, ram))) {
             return Ok(None);
         }
         let grouped = |t: &&ocak_gguf::TensorInfo| {
@@ -145,7 +147,11 @@ impl DiskIo {
         split: Option<&StrippedExpertManifest>,
     ) -> Result<Self, EngineError> {
         let mut policy = DiskExpertStore::configured_policy();
-        if std::env::var_os("OCAK_EXPERT_RAM_MAX_MB").is_none() {
+        if ctx.is_integrated() && std::env::var_os("OCAK_EXPERT_RAM_MB").is_none() {
+            // On UMA, L1 `ExpertCache` is already in system RAM; disable the redundant L2 RAM LRU copy
+            // so 100% of available RAM serves zero-copy GPU-readable L1 slots without double-buffering.
+            policy = RamBudgetPolicy::fixed(0);
+        } else if std::env::var_os("OCAK_EXPERT_RAM_MAX_MB").is_none() {
             policy = with_free_ram(policy, ocak_sysfs::amdgpu::own_memory().available_bytes);
         }
         let mut stride = 0;
@@ -335,7 +341,7 @@ impl DiskIo {
         Ok(true)
     }
 
-    /// Fills the VRAM cache of layer `li` after its lookup of `count` ids has been recorded (`misses`).
+    /// Fills the VRAM (or UMA-mapped) cache of layer `li` after its lookup of `count` ids has been recorded (`misses`).
     fn fill(
         &mut self,
         rec: &mut Recorder<'_>,
@@ -351,8 +357,27 @@ impl DiskIo {
         let w = self.words(words);
         let n = (w[0] as usize).min(count as usize);
         let missing: Vec<(usize, usize)> = w[1..1 + 2 * n].chunks_exact(2).map(|p| (p[0] as usize, p[1] as usize)).collect();
-        let dst: Vec<&Buffer> = cache.bufs.iter().collect();
-        let r = self.load(rec, li, &missing, &dst, slices);
+        let r = if cache.is_mapped() {
+            // Zero-copy UMA path: write missing experts directly into the host-mapped coherent cache slots
+            // without recording any GPU staging copy or barrier.
+            let mut res = Ok(());
+            for part in missing.chunks(self.cap) {
+                let ids: Vec<usize> = part.iter().map(|p| p.0).collect();
+                if let Err(e) = self.store.fetch_experts_batch(li, &ids, self.stage.bytes_mut(), self.stride) {
+                    res = Err(e);
+                    break;
+                }
+                let stage = self.stage.bytes();
+                for (j, &(_, at)) in part.iter().enumerate() {
+                    let off = j * self.stride;
+                    cache.write_mapped_slot(at, &stage[off..off + self.stride], slices);
+                }
+            }
+            res
+        } else {
+            let dst: Vec<&Buffer> = cache.bufs.iter().collect();
+            self.load(rec, li, &missing, &dst, slices)
+        };
         if r.is_err() {
             // The lookup already counts the missing experts as present: forget them all.
             rec.fill_zero(&cache.state);

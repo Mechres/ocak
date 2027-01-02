@@ -1261,6 +1261,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            mapped: false,
         })
     }
 
@@ -1286,6 +1287,7 @@ impl VkContext {
                     buf,
                     mem,
                     size,
+                    mapped: false,
                 };
                 unsafe {
                     if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
@@ -1319,6 +1321,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            mapped: false,
         })
     }
 
@@ -1349,6 +1352,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            mapped: false,
         })
     }
 
@@ -1366,29 +1370,60 @@ impl VkContext {
     /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
     /// whole life.
     pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        let (buffer, ptr) = self.create_uma_mapped_buffer(bytes)?;
+        let len = buffer.size as usize;
+        Ok(SharedBuffer {
+            buf: Arc::new(buffer),
+            ptr,
+            len,
+        })
+    }
+
+    /// Like `create_shared_buffer`, returning the owned `Buffer` and its persistent host-mapped pointer directly
+    /// (for zero-copy UMA expert caches filled from disk without a GPU staging copy).
+    pub fn create_uma_mapped_buffer(self: &Arc<Self>, bytes: u64) -> Result<(Buffer, *mut u8), VkError> {
         let size = bytes.max(16);
+        let host_cc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let (buf, mem) = unsafe {
             alloc_raw_buffer(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
+                host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
                 &self.share_families,
-            )?
+            )
+            .or_else(|_| {
+                alloc_raw_buffer(
+                    &self.device,
+                    &self.mem_props,
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    host_cc,
+                    &self.share_families,
+                )
+            })?
         };
-        let buffer = Buffer {
-            ctx: Arc::clone(self),
-            buf,
-            mem,
-            size,
+        let ptr = match unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) } {
+            Ok(p) => p as *mut u8,
+            Err(e) => {
+                unsafe {
+                    self.device.destroy_buffer(buf, None);
+                    self.device.free_memory(mem, None);
+                }
+                return Err(e.into());
+            }
         };
-        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
-        Ok(SharedBuffer {
-            buf: Arc::new(buffer),
+        Ok((
+            Buffer {
+                ctx: Arc::clone(self),
+                buf,
+                mem,
+                size,
+                mapped: true,
+            },
             ptr,
-            len: size as usize,
-        })
+        ))
     }
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).

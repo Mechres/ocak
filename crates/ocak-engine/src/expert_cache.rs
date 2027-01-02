@@ -176,9 +176,18 @@ pub fn plan_for_host(
 /// Cache state and slot storage of one layer: one buffer per expert tensor, stacked by slot.
 pub struct ExpertCache {
     pub bufs: Vec<Buffer>,
+    /// Persistent host-mapped pointers for `bufs` on UMA zero-copy disk caches (empty on discrete GPUs).
+    mapped: Vec<*mut u8>,
     pub state: Buffer,
     pub slots: u32,
 }
+
+#[cfg(feature = "vulkan")]
+// SAFETY: `mapped` pointers live for the lifetime of `bufs` (which own the Vulkan memory) and are only written
+// by `DiskIo::fill` after `rec.flush()` ensures the GPU is idle on those slots.
+unsafe impl Send for ExpertCache {}
+#[cfg(feature = "vulkan")]
+unsafe impl Sync for ExpertCache {}
 
 #[cfg(feature = "vulkan")]
 impl ExpertCache {
@@ -198,9 +207,56 @@ impl ExpertCache {
         ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
         Some(Self {
             bufs,
+            mapped: Vec::new(),
             state,
             slots: slots as u32,
         })
+    }
+
+    /// Like `new`, allocating host-visible cached UMA buffers mapped for direct CPU/NVMe fills without a GPU copy.
+    pub fn new_uma_mapped(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        let slots = slots.min(MAX_SLOTS);
+        if slice_bytes.iter().any(|b| b % 16 != 0) {
+            return None;
+        }
+        let mut bufs = Vec::with_capacity(slice_bytes.len());
+        let mut mapped = Vec::with_capacity(slice_bytes.len());
+        for &b in slice_bytes {
+            let (buf, ptr) = ctx.create_uma_mapped_buffer(b * slots as u64).ok()?;
+            bufs.push(buf);
+            mapped.push(ptr);
+        }
+        let words = 1 + n_expert + 2 * slots + 2;
+        let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
+        ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
+        Some(Self {
+            bufs,
+            mapped,
+            state,
+            slots: slots as u32,
+        })
+    }
+
+    /// True when `bufs` are persistently host-mapped for zero-copy UMA disk fills.
+    pub fn is_mapped(&self) -> bool {
+        !self.mapped.is_empty() && self.mapped.len() == self.bufs.len()
+    }
+
+    /// Copies one expert's tensor slices directly from `src` (packed contiguously in `slices` order) into slot `at`
+    /// of this UMA-mapped cache on the CPU, skipping any GPU transfer command.
+    pub fn write_mapped_slot(&self, at: usize, src: &[u8], slices: &[u64]) {
+        debug_assert!(self.is_mapped() && at < self.slots as usize && slices.len() == self.mapped.len());
+        let mut off = 0usize;
+        for (k, &s) in slices.iter().enumerate() {
+            let len = s as usize;
+            let dst_off = at * len;
+            debug_assert!(off + len <= src.len() && (dst_off + len) as u64 <= self.bufs[k].size());
+            // SAFETY: caller flushed GPU work before writing this slot; bounds checked above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().add(off), self.mapped[k].add(dst_off), len);
+            }
+            off += len;
+        }
     }
 
     /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).

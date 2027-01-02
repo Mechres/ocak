@@ -515,7 +515,7 @@ impl VkExec {
         let mut on_disk = false;
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             // A canvas is too many tokens for the cache.
-            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
+            (Some(m), _) if moe_gtt_layers > 0 && cfg.canvas.is_none() => {
                 let bytes = |i: usize, n: &str| {
                     if n.is_empty() {
                         0
@@ -524,50 +524,79 @@ impl VkExec {
                     }
                 };
                 let layer_bytes: Vec<u64> = span.clone().map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
-                // The draft head's block follows the last layer.
-                let head = whole && cfg.spec().supports_mtp_drafter && std::env::var_os("OCAK_DISABLE_MTP").is_none();
-                let head_bytes = if head {
-                    stage_names.iter().map(|n| bytes(cfg.n_layer, n)).sum()
-                } else {
-                    0
-                };
                 let in_vram = span.len().saturating_sub(moe_gtt_layers);
-                let free_host = crate::gpu_mem::free_host_visible(&ctx);
-                let (resident, slots) = crate::expert_cache::plan_for_host(in_vram, m, &layer_bytes, head_bytes, free_host);
-                let in_host = layer_bytes[resident..].iter().sum::<u64>();
-                let free = free_host.saturating_sub(crate::gpu_mem::host_reserve(1536));
                 let mode = DiskMode::from_env();
-                let wanted = mode.wants(in_host, free, ocak_sysfs::amdgpu::host_memory().total_bytes);
-                if !wanted && in_host > free {
-                    eprintln!(
-                        "ocak: {} MiB of experts go to host memory, which has {} MiB free: OCAK_EXPERT_DISK_CACHE=auto reads them from the model file instead",
-                        in_host >> 20,
-                        free_host >> 20
-                    );
-                }
-                let plan = wanted
-                    .then(|| {
-                        let batch = ((PREFILL_BATCH_DISK - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
-                        let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
-                        expert_disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
-                    })
-                    .flatten();
                 let grouped = |n: &&str| {
                     let t = expert_meta(&g, split_ref, &format!("blk.{}.{n}", cfg.n_layer - 1));
                     t.is_some_and(|t| t.ne[0].is_multiple_of(32) && (t.n_bytes / m.n_expert as u64).is_multiple_of(16))
                 };
                 let can =
                     whole && stage_names.iter().filter(|n| !n.is_empty()).all(grouped) && ctx.try_begin().is_ok_and(|r| r.can_split());
-                match plan.filter(|_| can) {
-                    Some((resident, slots)) => {
-                        on_disk = true;
-                        (span.start + resident, slots)
-                    }
-                    None => {
-                        if wanted {
-                            eprintln!("ocak: expert disk mode is not possible here (too little free VRAM, several GPUs, or the driver)");
+                if uma {
+                    // On UMA, `moe_gtt_layers > 0` means experts exceed available unified RAM.
+                    // Stream them from NVMe into a zero-copy host-mapped UMA `ExpertCache` (keeping ~2 layers of
+                    // unified RAM headroom for staging and prefill prefetch).
+                    let wanted = mode != DiskMode::Off;
+                    let plan = wanted
+                        .then(|| {
+                            let uma_in_vram = in_vram.saturating_sub(2);
+                            expert_disk::plan(span.len(), uma_in_vram, m.n_expert, m.n_used, 0)
+                        })
+                        .flatten();
+                    match plan.filter(|_| can) {
+                        Some((resident, slots)) => {
+                            on_disk = true;
+                            (span.start + resident, slots)
                         }
-                        (span.start + resident, slots)
+                        None => {
+                            if wanted {
+                                eprintln!(
+                                    "ocak: UMA expert disk mode is not possible here (too little free RAM or incompatible tensor shapes)"
+                                );
+                            }
+                            (span.start + in_vram, 0)
+                        }
+                    }
+                } else {
+                    // The draft head's block follows the last layer.
+                    let head = whole && cfg.spec().supports_mtp_drafter && std::env::var_os("OCAK_DISABLE_MTP").is_none();
+                    let head_bytes = if head {
+                        stage_names.iter().map(|n| bytes(cfg.n_layer, n)).sum()
+                    } else {
+                        0
+                    };
+                    let free_host = crate::gpu_mem::free_host_visible(&ctx);
+                    let (resident, slots) = crate::expert_cache::plan_for_host(in_vram, m, &layer_bytes, head_bytes, free_host);
+                    let in_host = layer_bytes[resident..].iter().sum::<u64>();
+                    let free = free_host.saturating_sub(crate::gpu_mem::host_reserve(1536));
+                    let wanted = mode.wants(in_host, free, ocak_sysfs::amdgpu::host_memory().total_bytes);
+                    if !wanted && in_host > free {
+                        eprintln!(
+                            "ocak: {} MiB of experts go to host memory, which has {} MiB free: OCAK_EXPERT_DISK_CACHE=auto reads them from the model file instead",
+                            in_host >> 20,
+                            free_host >> 20
+                        );
+                    }
+                    let plan = wanted
+                        .then(|| {
+                            let batch = ((PREFILL_BATCH_DISK - PREFILL_BATCH) * batch_row_floats(&cfg, 0, 0, 0) * 4) as u64;
+                            let expert = layer_bytes.iter().max().map_or(1, |b| b / m.n_expert as u64).max(1);
+                            expert_disk::plan(span.len(), in_vram, m.n_expert, m.n_used, batch.div_ceil(expert) as usize)
+                        })
+                        .flatten();
+                    match plan.filter(|_| can) {
+                        Some((resident, slots)) => {
+                            on_disk = true;
+                            (span.start + resident, slots)
+                        }
+                        None => {
+                            if wanted {
+                                eprintln!(
+                                    "ocak: expert disk mode is not possible here (too little free VRAM, several GPUs, or the driver)"
+                                );
+                            }
+                            (span.start + resident, slots)
+                        }
                     }
                 }
             }
@@ -582,7 +611,7 @@ impl VkExec {
             );
         }
         let moe_gtt_layers = span.end - resident_layers;
-        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && !uma {
+        let moe_stage: Option<[Buffer; 3]> = if moe_gtt_layers > 0 && cfg.moe.is_some() && (!uma || on_disk) {
             let mx = |name: &str| {
                 if name.is_empty() {
                     return 4;
@@ -1145,7 +1174,11 @@ impl VkExec {
                         on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && gu_gtt && d_gtt {
                             let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
-                            crate::expert_cache::ExpertCache::new(&ctx, &[gu_slice, d_slice], n, cache_slots)
+                            if uma && place == Place::File {
+                                crate::expert_cache::ExpertCache::new_uma_mapped(&ctx, &[gu_slice, d_slice], n, cache_slots)
+                            } else {
+                                crate::expert_cache::ExpertCache::new(&ctx, &[gu_slice, d_slice], n, cache_slots)
+                            }
                         } else {
                             None
                         },
@@ -1251,7 +1284,16 @@ impl VkExec {
                         in_gtt: g_gtt || u_gtt || d_gtt,
                         on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && g_gtt && u_gtt && d_gtt {
-                            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
+                            if uma && place == Place::File {
+                                crate::expert_cache::ExpertCache::new_uma_mapped(
+                                    &ctx,
+                                    &[g_slice, u_slice, d_slice],
+                                    m.n_expert,
+                                    cache_slots,
+                                )
+                            } else {
+                                crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
+                            }
                         } else {
                             None
                         },

@@ -461,14 +461,13 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     };
     let uma_over = gpu && free.uma && host.is_some_and(|h| uma_total_bytes > h);
     let over = uma_over || room.is_some_and(|r| host_bytes > r);
-    // `expert_disk`: a model with experts larger than all of the RAM reads them from the file, if each layer can keep
-    // the experts of one token in VRAM.
+    // `expert_disk`: a model with experts larger than RAM (or exceeding unified RAM on an APU) reads them from the
+    // file, if each layer can keep the experts of one token in its cache.
     let on_disk = over
         && pinned
-        && !uma_over
         && matches!(backend, BackendKind::Vulkan)
         && cfg.canvas.is_none()
-        && free.host_total.is_some_and(|r| host_bytes > r)
+        && (uma_over || free.host_total.is_some_and(|r| host_bytes > r))
         && cfg.moe.is_some_and(|m| {
             let in_vram = moe.saturating_sub(plan.n_cpu_moe) * m.n_expert;
             moe > 0 && in_vram.saturating_sub(m.n_expert / 2) >= moe * m.n_used
@@ -488,16 +487,16 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free: FreeMem)
     } else {
         Verdict::Fits
     };
-    if uma_over && pinned {
+    if on_disk {
+        notes.push(
+            "expect a few tokens per second: slower at first, faster once the experts in use are cached. A fast SSD matters most".into(),
+        );
+    } else if uma_over && pinned {
         notes.push(format!(
             "weights + KV need {} of unified memory, but only {} of system RAM is free: pick a smaller quantization",
             fmt_gib(uma_total_bytes),
             fmt_gib(host.unwrap_or(0))
         ));
-    } else if on_disk {
-        notes.push(
-            "expect a few tokens per second: slower at first, faster once the experts in use are in RAM. A fast SSD matters most".into(),
-        );
     } else if over && pinned {
         notes.push(format!(
             "{} would have to stay in system RAM, but the GPU can use only {} of it: pick a smaller quantization",
