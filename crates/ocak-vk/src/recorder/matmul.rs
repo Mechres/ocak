@@ -224,7 +224,7 @@ impl<'a> Recorder<'a> {
     ) -> Option<u64> {
         if !swiglu_fuse_enabled()
             || !self.mmq
-            || !self.mmq_prefill
+            || (require_min_batch && !self.mmq_prefill)
             || !gate_off.is_multiple_of(4)
             || !up_off.is_multiple_of(4)
             || !act_off.is_multiple_of(4)
