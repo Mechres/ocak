@@ -1359,10 +1359,12 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 
 ### Verification and current status
 
-- Gates at `aaad617`: fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66 passed /
-  9 ignored; `ocak-engine` qwen4 18 passed / 10 ignored (+ 281 passed full lib at `7830f4b`); IQ4
-  parity `PARITY OK`; IQ3 MTP check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. (Default rustc
-  1.101 clippy has new lints in unrelated crates; keep CI gates on 1.97.0.)
+- Gates at `c38d291` (PR #185): fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66
+  passed / 9 ignored; `ocak-engine` 284 passed / 54 ignored; IQ3 + IQ4 parity `PARITY OK`; IQ3 MTP
+  check `maxdiff 0.0000`, 45/60, `HIP MTP CHECK OK`. Clean 3-run bench medians (HIP defaults, 95/95
+  MTP; host-noisy): 6200/128 IQ4 prefill 1307 tok/s / decode 84.7, IQ3 1293 / 92.7; 512/128 IQ4
+  984 / 96.1, IQ3 1275 / 101.6. (Default rustc 1.101 clippy has new lints in unrelated crates; keep
+  CI gates on 1.97.0.)
 - **Open PR**: https://github.com/Mechres/ocak/pull/185 (PR #179 merged as `936eec31`; branch rebased onto `d4bb8a38`).
 - **Prefill 6200**: IQ4 4.77 s (1313 tok/s), IQ3 4.72 s (1326 tok/s) with PLE prefetch, vs VK
   4.76 s (1316 tok/s).
@@ -1374,6 +1376,6 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   (4-row blocks `bc70bbc`) 217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms,
   `qmv1_q6_k` output head 86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation),
   q6_k hc_up 157 -> 60 ms with `3416eac`. No dedup port, no row-tiled dense qmv.
-- **Next targets**: monitor PR #185 / pending pre-merge gates; decode verify gap now ~25 ms (batch4
+- **Next targets**: monitor PR #185 (validation passed); decode verify gap now ~25 ms (batch4
   ~27.3 ms/call); sparse remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled
   variant tried and reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
