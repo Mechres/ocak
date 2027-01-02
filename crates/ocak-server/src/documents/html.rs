@@ -169,6 +169,7 @@ mod tests {
         let start = std::time::Instant::now();
         let t = super::to_text(&doc);
         assert!(t.contains("end"));
-        assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+        // Quadratic time would take many minutes; slow CI machines have needed 6 s.
+        assert!(start.elapsed().as_secs() < 30, "took {:?}", start.elapsed());
     }
 }
