@@ -194,12 +194,28 @@ fn plan_memory_with(
         match (backend, crate::qwen4_exec::Qwen4Mem::from_gguf(g, crate::qwen4_vk_batch())) {
             (BackendKind::Vulkan, Some(plan)) => {
                 weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
-                vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
                 let rba_cfg = crate::rba_kv::RbaConfig::from_env(total_vram.unwrap_or(u64::MAX));
-                if plan.kpool > 0 && rba_cfg.active_for(max_ctx, !discrete) {
+                let free_host = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                let cold_kv = plan.cold_kv_bytes(max_ctx);
+                if plan.kpool > 0 && rba_cfg.nvme_hint_needed(max_ctx, cold_kv, free_host, !discrete) {
+                    note!(
+                        log,
+                        "ocak: Qwen4 KV at {max_ctx} tokens needs {} MiB; set OCAK_RBA_COLD=nvme to spill cold KV pages to temporary NVMe files",
+                        cold_kv >> 20
+                    );
+                }
+                let rba_tier = if plan.kpool > 0 {
+                    rba_cfg.tier_for(max_ctx, cold_kv, free_host, !discrete)
+                } else {
+                    crate::rba_kv::RbaTier::Off
+                };
+                if rba_tier != crate::rba_kv::RbaTier::Off {
+                    // Largest per-layer VRAM buffer is `ix.pooled` (not `kv`), so 256K-1M stays well under Vulkan's 4 GiB limit.
+                    vk_buffer_page_bytes = Some((plan.pooled_page_bytes / plan.n_full.max(1)).max(16));
                     budget_offset += plan.rba_bank_bytes(rba_cfg.pages) + (64 << 20);
                     plan.rba_page_bytes()
                 } else {
+                    vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
                     plan.page_bytes
                 }
             }

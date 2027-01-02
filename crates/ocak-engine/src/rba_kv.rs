@@ -10,6 +10,7 @@
 
 #[cfg(feature = "vulkan")]
 use crate::exec::EngineError;
+use crate::rba_nvme::RbaColdMode;
 #[cfg(feature = "vulkan")]
 use ocak_vk::{Buffer, VkContext};
 #[cfg(feature = "vulkan")]
@@ -26,8 +27,8 @@ pub const RBA_MIN_PAGES: usize = 544;
 /// Maximum bank capacity supported by `rba_resolve.comp` (`MAX_SLOTS = 2048` in shared memory).
 pub const RBA_MAX_PAGES: usize = 2048;
 
-/// Maximum unique misses per `rba_resolve.comp` dispatch (`MAX_MISSES = 1280` in shared memory).
-pub const RBA_MAX_MISSES: usize = 1280;
+/// Maximum unique misses per `rba_resolve.comp` dispatch (`MAX_MISSES = 1536` in shared memory).
+pub const RBA_MAX_MISSES: usize = 1536;
 
 /// Largest card (total VRAM) that gets the bank by default: 8 GiB, with room for how drivers count. With more VRAM the expert
 /// cache is large enough, and the bank only makes long prompts slower (RX 6700 XT 12 GB, 69K tokens: 1300 -> 1010 tok/s).
@@ -47,14 +48,31 @@ pub enum RbaMode {
     Off,
 }
 
+/// Effective RBA backing tier chosen for a given `(cap, cold_kv_bytes, free_host_ram, is_apu)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RbaTier {
+    /// RBA disabled: KV lives directly in VRAM (or slot GTT).
+    Off,
+    /// Phase 1: fixed VRAM LRFU bank backed by Host GTT `kv_cold` (zero CPU stalls).
+    Gtt,
+    /// Phase 2: fixed VRAM LRFU bank backed by `RbaNvmeStore` (bounded L2 RAM + 4K NVMe files).
+    Nvme,
+}
+
 /// Default prefill sub-slice (tokens) resolved into the VRAM RBA bank during sparse prefill.
 /// Keeps prefill `attn_sparse` hitting VRAM (~90%+ hit rate) instead of reading `kv_cold` over PCIe.
 pub const RBA_DEFAULT_PREFILL_SLICE: usize = 64;
+
+/// Maximum `cold_kv_bytes` kept in Host GTT in `OCAK_RBA_COLD=auto` mode before switching to NVMe (2 GiB).
+const AUTO_GTT_MAX_BYTES: u64 = 2 << 30;
+/// Minimum `cold_kv_bytes` on a UMA APU before `OCAK_RBA_COLD=auto` activates Phase 2 NVMe (1 GiB).
+const AUTO_APU_NVME_MIN_BYTES: u64 = 1 << 30;
 
 /// Configuration for the RBA VRAM KV bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RbaConfig {
     pub mode: RbaMode,
+    pub cold_mode: RbaColdMode,
     pub pages: usize,
     pub prefill_slice: usize,
     pub prof: bool,
@@ -69,6 +87,7 @@ impl RbaConfig {
             Some("1" | "on" | "ON" | "true" | "TRUE") => RbaMode::Force,
             _ => RbaMode::Auto,
         };
+        let cold_mode = RbaColdMode::from_env();
         let pages = std::env::var("OCAK_RBA_PAGES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -82,6 +101,7 @@ impl RbaConfig {
         let prof = std::env::var("OCAK_RBA_PROF").is_ok_and(|v| v.trim() != "0" && !v.trim().is_empty());
         Self {
             mode,
+            cold_mode,
             pages,
             prefill_slice,
             prof,
@@ -89,15 +109,59 @@ impl RbaConfig {
         }
     }
 
-    /// True if RBA should be active at context capacity `cap` on this device (`is_apu` = UMA APU).
-    /// On UMA APUs, VRAM and GTT share physical RAM so GTT->VRAM banking brings no bandwidth gain
-    /// in Phase 1 (auto stays off; Phase 2 NVMe cold KV will enable RBA on APUs).
-    pub fn active_for(&self, cap: usize, is_apu: bool) -> bool {
+    fn gtt_fits_comfortably(cold_kv_bytes: u64, free_host_ram: u64) -> bool {
+        cold_kv_bytes <= AUTO_GTT_MAX_BYTES && (free_host_ram == 0 || cold_kv_bytes <= free_host_ram / 3)
+    }
+
+    /// Selects the effective RBA tier (`Off`, `Gtt`, or `Nvme`) for context capacity `cap`.
+    /// - `OCAK_RBA_COLD=auto` (default) never writes to disk: it chooses only between `Off` and
+    ///   Phase 1 RAM (`Gtt`), matching master (`<= 8 GiB` discrete GPUs once `cap > pages * 16`).
+    /// - `OCAK_RBA_COLD=nvme` opts into Phase 2 NVMe cold KV backing on any GPU or UMA APU once
+    ///   `cap > pages * 16` (or at any context size when combined with `OCAK_RBA_KV=1`).
+    pub fn tier_for(&self, cap: usize, _cold_kv_bytes: u64, _free_host_ram: u64, is_apu: bool) -> RbaTier {
         match self.mode {
-            RbaMode::Off => false,
-            RbaMode::Force => true,
-            RbaMode::Auto => !is_apu && self.vram <= RBA_AUTO_MAX_VRAM && cap > self.pages * 16,
+            RbaMode::Off => RbaTier::Off,
+            RbaMode::Force => match self.cold_mode {
+                RbaColdMode::Nvme => RbaTier::Nvme,
+                RbaColdMode::Auto | RbaColdMode::Gtt => RbaTier::Gtt,
+            },
+            RbaMode::Auto => {
+                if cap <= self.pages * 16 {
+                    return RbaTier::Off;
+                }
+                match self.cold_mode {
+                    RbaColdMode::Nvme => RbaTier::Nvme,
+                    RbaColdMode::Auto | RbaColdMode::Gtt => {
+                        if !is_apu && self.vram <= RBA_AUTO_MAX_VRAM {
+                            RbaTier::Gtt
+                        } else {
+                            RbaTier::Off
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    /// True when `OCAK_RBA_COLD=auto` kept the NVMe tier off (opt-in) in a regime where cold KV
+    /// would pressure host RAM (UMA APU or `<= 8 GiB` discrete GPU) or VRAM (`> 8 GiB` discrete GPU),
+    /// so Ocak can print a one-line hint pointing to `OCAK_RBA_COLD=nvme`.
+    pub fn nvme_hint_needed(&self, cap: usize, cold_kv_bytes: u64, free_host_ram: u64, is_apu: bool) -> bool {
+        if self.mode == RbaMode::Off || self.cold_mode != RbaColdMode::Auto || cap <= self.pages * 16 {
+            return false;
+        }
+        if is_apu {
+            cold_kv_bytes > AUTO_APU_NVME_MIN_BYTES || (free_host_ram > 0 && cold_kv_bytes > free_host_ram / 3)
+        } else if self.vram <= RBA_AUTO_MAX_VRAM {
+            !Self::gtt_fits_comfortably(cold_kv_bytes, free_host_ram)
+        } else {
+            self.vram != u64::MAX && cold_kv_bytes > self.vram / 3
+        }
+    }
+
+    /// Convenience helper: true if either Phase 1 GTT or Phase 2 NVMe RBA is active at `cap`.
+    pub fn active_for(&self, cap: usize, cold_kv_bytes: u64, free_host_ram: u64, is_apu: bool) -> bool {
+        self.tier_for(cap, cold_kv_bytes, free_host_ram, is_apu) != RbaTier::Off
     }
 
     /// Maximum decode/verify batch size `bt` that is mathematically guaranteed to fit inside
@@ -352,31 +416,70 @@ mod tests {
     fn config_auto_policy_and_batch_limits() {
         let cfg = RbaConfig {
             mode: RbaMode::Auto,
+            cold_mode: RbaColdMode::Auto,
             pages: RBA_DEFAULT_PAGES,
             prefill_slice: RBA_DEFAULT_PREFILL_SLICE,
             prof: false,
             vram: 8 << 30,
         };
-        // Short context (<= 17,408 tokens): inactive even on discrete GPU.
-        assert!(!cfg.active_for(16_384, false));
-        // Long context on discrete GPU: active.
-        assert!(cfg.active_for(32_768, false));
-        assert!(cfg.active_for(262_144, false));
-        // Larger cards: off unless asked for.
-        assert!(!RbaConfig { vram: 12 << 30, ..cfg }.active_for(262_144, false));
-        // UMA APU: Phase 1 Auto stays off (no GTT->VRAM bandwidth benefit).
-        assert!(!cfg.active_for(262_144, true));
+        let ram_16g_free = 6u64 << 30;
+        let ram_ally_free = 2700u64 << 20;
+        // Short context (<= 17,408 tokens): inactive everywhere, no NVMe hint.
+        assert_eq!(cfg.tier_for(16_384, 180 << 20, ram_16g_free, false), RbaTier::Off);
+        assert!(!cfg.nvme_hint_needed(16_384, 180 << 20, ram_16g_free, false));
+        // Default `OCAK_RBA_COLD=auto` never selects NVMe implicitly: chooses only Off vs GTT (RAM).
+        // 8 GiB discrete GPU: Phase 1 GTT at 64K-256K, printing NVMe hint once cold KV exceeds 2 GiB / 1/3 RAM.
+        assert_eq!(cfg.tier_for(65_536, 720 << 20, ram_16g_free, false), RbaTier::Gtt);
+        assert!(!cfg.nvme_hint_needed(65_536, 720 << 20, ram_16g_free, false));
+        assert_eq!(cfg.tier_for(131_072, 1440 << 20, ram_16g_free, false), RbaTier::Gtt);
+        assert!(!cfg.nvme_hint_needed(131_072, 1440 << 20, ram_16g_free, false));
+        assert_eq!(cfg.tier_for(262_144, 2880 << 20, ram_16g_free, false), RbaTier::Gtt);
+        assert!(cfg.nvme_hint_needed(262_144, 2880 << 20, ram_16g_free, false));
+        // 12 GiB discrete GPU: auto stays Off (as on master), printing NVMe hint at 512K-1M (> VRAM/3).
+        let cfg_12g = RbaConfig { vram: 12 << 30, ..cfg };
+        assert_eq!(cfg_12g.tier_for(65_536, 720 << 20, ram_16g_free, false), RbaTier::Off);
+        assert!(!cfg_12g.nvme_hint_needed(262_144, 2880 << 20, ram_16g_free, false));
+        assert_eq!(cfg_12g.tier_for(524_288, 5760 << 20, ram_16g_free, false), RbaTier::Off);
+        assert!(cfg_12g.nvme_hint_needed(524_288, 5760 << 20, ram_16g_free, false));
+        assert!(cfg_12g.nvme_hint_needed(1_048_576, 11_520 << 20, ram_16g_free, false));
+        // 24 GiB discrete GPU: hint only at 1M (> 8 GiB = VRAM/3).
+        let cfg_24g = RbaConfig { vram: 24 << 30, ..cfg };
+        assert!(!cfg_24g.nvme_hint_needed(524_288, 5760 << 20, ram_16g_free, false));
+        assert!(cfg_24g.nvme_hint_needed(1_048_576, 11_520 << 20, ram_16g_free, false));
+        // UMA APU (ROG Ally X): auto stays Off (no implicit disk writes), printing NVMe hint at >= 128K.
+        assert_eq!(cfg.tier_for(65_536, 720 << 20, ram_ally_free, true), RbaTier::Off);
+        assert!(!cfg.nvme_hint_needed(65_536, 720 << 20, ram_ally_free, true));
+        assert_eq!(cfg.tier_for(131_072, 1440 << 20, ram_ally_free, true), RbaTier::Off);
+        assert!(cfg.nvme_hint_needed(131_072, 1440 << 20, ram_ally_free, true));
+        assert_eq!(cfg.tier_for(262_144, 2880 << 20, ram_ally_free, true), RbaTier::Off);
+        assert!(cfg.nvme_hint_needed(262_144, 2880 << 20, ram_ally_free, true));
+        // Explicit `OCAK_RBA_COLD=nvme` opts into NVMe above the bank window on any card or APU.
+        let opt_nvme = RbaConfig {
+            cold_mode: RbaColdMode::Nvme,
+            ..cfg_12g
+        };
+        assert_eq!(opt_nvme.tier_for(16_384, 180 << 20, ram_16g_free, false), RbaTier::Off);
+        assert_eq!(opt_nvme.tier_for(32_768, 360 << 20, ram_16g_free, false), RbaTier::Nvme);
+        assert_eq!(opt_nvme.tier_for(131_072, 1440 << 20, ram_ally_free, true), RbaTier::Nvme);
+        assert!(!opt_nvme.nvme_hint_needed(262_144, 2880 << 20, ram_16g_free, false));
+        // `OCAK_RBA_KV=1` alone (with `OCAK_RBA_COLD=auto`) still stays in RAM (GTT), never disk.
+        let force_gtt = RbaConfig {
+            mode: RbaMode::Force,
+            ..cfg_12g
+        };
+        assert_eq!(force_gtt.tier_for(4096, 45 << 20, ram_16g_free, false), RbaTier::Gtt);
         // Default 1088 pages covers both decode (bt=1) and MTP verify (bt=2) for top=512.
         assert_eq!(cfg.max_batch_for(512), 2);
 
         let small = RbaConfig {
             mode: RbaMode::Force,
+            cold_mode: RbaColdMode::Nvme,
             pages: 600,
             prefill_slice: RBA_DEFAULT_PREFILL_SLICE,
             prof: true,
             vram: 12 << 30,
         };
-        assert!(small.active_for(4096, true));
+        assert_eq!(small.tier_for(4096, 45 << 20, ram_ally_free, true), RbaTier::Nvme);
         assert_eq!(small.max_batch_for(512), 1);
     }
 

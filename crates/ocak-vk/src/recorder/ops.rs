@@ -1923,8 +1923,39 @@ impl<'a> Recorder<'a> {
         dirty_lo: u32,
         dirty_hi: u32,
     ) {
-        assert!(bt > 0 && n_slots <= 2048);
-        let pc = [pos0, bt, kpool, top, n_slots, cap_pages, dirty_lo, dirty_hi, tok_off];
+        self.rba_resolve_checked(
+            ids, cnt, pt_vram, state, misses, pos0, tok_off, bt, kpool, top, n_slots, cap_pages, dirty_lo, dirty_hi, 0,
+        );
+    }
+
+    /// `rba_resolve_at` with explicit `overflow_mode`:
+    /// - `0`: Phase 1 GTT fallback (unadmitted misses stay `u32::MAX` for `kv_cold[log_page]`).
+    /// - `1`: Phase 2 strict abort (`bt <= 4`: writes `misses[0] = u32::MAX` with 0 mutations if
+    ///   `nm_total > MAX_MISSES || nm_total > n_untouched`).
+    /// - `2`: Phase 2 staged-overflow prefill (`bt > 4`: aborts only if `nm_total > MAX_MISSES`;
+    ///   admits `min(nm_total, n_untouched)` into VRAM and tags remaining misses with
+    ///   `0x80000000u | k` in `pt_vram` and `misses[]` for temporary `overflow_stage[k]` reads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rba_resolve_checked(
+        &mut self,
+        ids: &Buffer,
+        cnt: &Buffer,
+        pt_vram: &Buffer,
+        state: &Buffer,
+        misses: &Buffer,
+        pos0: u32,
+        tok_off: u32,
+        bt: u32,
+        kpool: u32,
+        top: u32,
+        n_slots: u32,
+        cap_pages: u32,
+        dirty_lo: u32,
+        dirty_hi: u32,
+        overflow_mode: u32,
+    ) {
+        assert!(bt > 0 && bt != u32::MAX && n_slots <= 2048);
+        let pc = [pos0, bt, kpool, top, n_slots, cap_pages, dirty_lo, dirty_hi, tok_off, overflow_mode];
         self.dispatch_raw(
             &self.ctx.pipelines.rba_resolve,
             &[ids.buf, cnt.buf, pt_vram.buf, state.buf, misses.buf],
@@ -1935,10 +1966,27 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// Restores the `ov_count` temporary tagged overflow entries (`0x80000000u | k`) listed at
+    /// `misses[1 + 2 * ov_start ..]` back to `u32::MAX` (`UNMAPPED`) in `pt_vram[]`.
+    pub fn rba_clear_overflow(&mut self, pt_vram: &Buffer, misses: &Buffer, ov_start: u32, ov_count: u32, cap_pages: u32) {
+        if ov_count == 0 {
+            return;
+        }
+        let pc = [0u32, u32::MAX, 0u32, 0u32, 0u32, cap_pages, ov_start, ov_count, 0u32, 0u32];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rba_resolve,
+            &[misses.buf, misses.buf, pt_vram.buf, misses.buf, misses.buf],
+            bytemuck::cast_slice(&pc),
+            1,
+            1,
+            1,
+        );
+    }
+
     /// Invalidates all RBA VRAM bank slots holding logical page >= `from_page` (`0` clears the bank).
     pub fn rba_invalidate(&mut self, pt_vram: &Buffer, state: &Buffer, from_page: u32, n_slots: u32, cap_pages: u32) {
         assert!(n_slots <= 2048);
-        let pc = [0u32, 0u32, 0u32, 0u32, n_slots, cap_pages, from_page, 0u32, 0u32];
+        let pc = [0u32, 0u32, 0u32, 0u32, n_slots, cap_pages, from_page, 0u32, 0u32, 0u32];
         self.dispatch_raw(
             &self.ctx.pipelines.rba_resolve,
             &[state.buf, state.buf, pt_vram.buf, state.buf, state.buf],
@@ -1955,12 +2003,39 @@ impl<'a> Recorder<'a> {
         if max_copies == 0 {
             return;
         }
-        let pc = [page_vec4];
+        let pc = [page_vec4, 0u32, 0u32, 0u32, page_vec4];
         self.dispatch_raw(
             &self.ctx.pipelines.rba_admit,
             &[misses.buf, kv_cold.buf, kv_bank.buf],
             bytemuck::cast_slice(&pc),
             max_copies,
+            1,
+            1,
+        );
+    }
+
+    /// Copies `count` sequential pages staged at 4K-aligned stride `src_stride_vec4` inside `stage_buf`
+    /// into the bank slots listed in `misses[base_j .. base_j + count]` (Phase 2 NVMe backing).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rba_admit_staged(
+        &mut self,
+        misses: &Buffer,
+        stage_buf: &Buffer,
+        kv_bank: &Buffer,
+        page_vec4: u32,
+        src_stride_vec4: u32,
+        base_j: u32,
+        count: u32,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let pc = [page_vec4, 1u32, base_j, count, src_stride_vec4];
+        self.dispatch_raw(
+            &self.ctx.pipelines.rba_admit,
+            &[misses.buf, stage_buf.buf, kv_bank.buf],
+            bytemuck::cast_slice(&pc),
+            count,
             1,
             1,
         );

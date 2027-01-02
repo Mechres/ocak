@@ -541,6 +541,8 @@ struct SeqSet {
     mtp: Option<MtpSlot>,
     /// Deferred single-row drafter KV gap-fills belonging to this slot (see `pending_mtp_warm`).
     pending_warm: Vec<(Vec<f32>, u32, usize)>,
+    /// High-water token position written in this sequence (swapped with `seq_written_pos`).
+    written_pos: usize,
 }
 
 /// Bytes of a sequence copied at a time between the GPU and the disk (`save_sequence`, `save_ring_sequence`).
@@ -730,13 +732,48 @@ pub struct Qwen4VkExec {
     handed: Vec<f32>,
     /// RBA VRAM KV-page bank configuration and live state.
     rba_cfg: crate::rba_kv::RbaConfig,
-    rba_active: bool,
+    rba_tier: crate::rba_kv::RbaTier,
+    rba_nvme_cfg: crate::rba_nvme::RbaNvmeConfig,
+    rba_nvme: Option<crate::rba_nvme::RbaNvmeStore>,
+    rba_nvme_bufs: Option<RbaNvmeBufs>,
+    /// Per-full-layer upper bound (exclusive) of dense pages (`0..n`) currently mirrored in `bank.bank`.
+    rba_nvme_dense_synced: Vec<u32>,
+    /// Per-full-layer adaptive sparse-prefill slice size (`0` = default `rba_cfg.prefill_slice`).
+    rba_nvme_slice: Vec<u32>,
     is_apu: bool,
     pooled_f16: bool,
     rba_inval_from: Option<u32>,
     rba_last_pos: usize,
+    /// High-water token position written in the current sequence (for exact VRAM/GTT -> NVMe migration).
+    seq_written_pos: usize,
+    /// True while `ensure_slot_cap` temporarily removes a slot from `self.slots` to grow it,
+    /// keeping `slot_mode()` true even when only one slot is active.
+    in_slot_op: bool,
+    /// True once the one-line `OCAK_RBA_COLD=nvme` opt-in hint has been printed for this instance.
+    rba_nvme_hinted: bool,
     verify_pos0: usize,
     rba_prof_steps: usize,
+}
+
+/// Persistently mapped staging buffers used when `Qwen4VkExec` runs Phase 2 NVMe cold KV.
+struct RbaNvmeBufs {
+    /// Mapped `rba_misses` buffer (`1 + 2 * RBA_MAX_PAGES` u32s).
+    misses: SharedBuffer,
+    /// Shared 4K-aligned staging buffer (`stage_pages * disk_stride` bytes), reused sequentially across
+    /// full-attention layers for both `kv_write_batch` prefill chunks and `fetch_misses_to_stage`.
+    stage: SharedBuffer,
+    stage_pages: usize,
+    /// Per-layer decode/verify `kv_write` staging (`n_full * 2 * page_bytes` bytes).
+    tail: SharedBuffer,
+    /// Lazily allocated packed (`page_bytes` stride) overflow staging buffer (`RBA_MAX_MISSES * page_bytes`)
+    /// for 64-token sparse prefill slices whose union of unique pages exceeds VRAM bank capacity.
+    overflow_stage: Option<SharedBuffer>,
+    /// Reusable CPU scratch for extracting missed logical page IDs before fetching into `stage`.
+    miss_pages: Vec<u32>,
+    /// Reusable CPU scratch for extracting tagged overflow page IDs before fetching into `overflow_stage`.
+    ov_pages: Vec<u32>,
+    /// Cumulative overflow pages served via `overflow_stage` (for `OCAK_RBA_PROF=1`).
+    ov_served_pages: u64,
 }
 
 /// One input position: its embedding (token or image; on every card but the first the residuals of all streams), the token the PLE hash sees, and its RoPE triple.
@@ -1325,12 +1362,28 @@ fn mtp_memory(m: &GgufFile, max_ctx: usize) -> (u64, u64) {
 impl Qwen4VkExec {
     pub fn new(g: Arc<GgufFile>, max_ctx: usize) -> Result<Self, EngineError> {
         let ctx = VkContext::new().map_err(be)?;
-        Self::new_part(ctx, g, max_ctx, None)
+        Self::new_part_with_rba(ctx, g, max_ctx, None, None)
+    }
+
+    #[cfg(test)]
+    fn new_with_rba(g: Arc<GgufFile>, max_ctx: usize, rba_cfg: crate::rba_kv::RbaConfig) -> Result<Self, EngineError> {
+        let ctx = VkContext::new().map_err(be)?;
+        Self::new_part_with_rba(ctx, g, max_ctx, None, Some(rba_cfg))
     }
 
     /// The layers `span` of a model that is split over several cards (`split::SplitExec`), on `ctx`; `None`: all.
     /// Everything here numbers them from 0.
     pub(crate) fn new_part(ctx: Arc<VkContext>, g: Arc<GgufFile>, max_ctx: usize, span: Option<Range<usize>>) -> Result<Self, EngineError> {
+        Self::new_part_with_rba(ctx, g, max_ctx, span, None)
+    }
+
+    fn new_part_with_rba(
+        ctx: Arc<VkContext>,
+        g: Arc<GgufFile>,
+        max_ctx: usize,
+        span: Option<Range<usize>>,
+        rba_override: Option<crate::rba_kv::RbaConfig>,
+    ) -> Result<Self, EngineError> {
         let mut cpu = Qwen4Exec::new(Arc::clone(&g), max_ctx)?;
         let n_all = cpu.weights().0.len();
         let span = span.unwrap_or(0..n_all);
@@ -1396,9 +1449,22 @@ impl Qwen4VkExec {
         };
         let n_pages = cap.div_ceil(16) + 1;
         let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
-        let rba_cfg = crate::rba_kv::RbaConfig::from_env(ctx.vram_bytes());
+        let rba_cfg = rba_override.unwrap_or_else(|| crate::rba_kv::RbaConfig::from_env(ctx.vram_bytes()));
+        let rba_nvme_cfg = crate::rba_nvme::RbaNvmeConfig::from_env(is_apu);
         let pooled_f16 = crate::qwen4_exec::qwen4_pooled_f16();
-        let rba_active = idx_dim > 0 && rba_cfg.active_for(cap, is_apu);
+        let n_full_idx = layers_w
+            .iter()
+            .filter(|l| matches!(l.mixer, Mixer::Full { idx: Some(_), .. }))
+            .count();
+        let cold_kv_cap = n_pages as u64 * n_full_idx as u64 * page_words as u64 * 4;
+        let cold_kv_max = (max_ctx.div_ceil(16) as u64 + 1) * n_full_idx as u64 * page_words as u64 * 4;
+        let host_avail_load = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        let rba_nvme_hinted = idx_dim > 0 && n_full_idx > 0 && rba_cfg.nvme_hint_needed(max_ctx, cold_kv_max, host_avail_load, is_apu);
+        let rba_tier = if idx_dim > 0 && n_full_idx > 0 {
+            rba_cfg.tier_for(cap, cold_kv_cap, host_avail_load, is_apu)
+        } else {
+            crate::rba_kv::RbaTier::Off
+        };
         let raw_ring_toks = (pb_pad + 64).next_multiple_of(idx_kpool.max(64));
         let pooled_elem_bytes = if pooled_f16 { 2usize } else { 4usize };
         let mtp_cap0 = MTP_CAP0.min(max_ctx.max(256));
@@ -1422,7 +1488,8 @@ impl Qwen4VkExec {
                     let plan_copy = *p;
                     let has_idx = idx_dim > 0;
                     Box::new(move |c| {
-                        let rba_p = (has_idx && rba_cfg.active_for(c, is_apu)).then_some(rba_cfg.pages);
+                        let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                        let rba_p = (has_idx && rba_cfg.active_for(c, plan_copy.cold_kv_bytes(c), avail, is_apu)).then_some(rba_cfg.pages);
                         free.saturating_sub(fixed + plan_copy.vram_for_cap(c, rba_p, pb))
                     })
                 }
@@ -1440,7 +1507,8 @@ impl Qwen4VkExec {
                     let plan_copy = *p;
                     let has_idx = idx_dim > 0;
                     Box::new(move |c| {
-                        let rba_p = (has_idx && rba_cfg.active_for(c, is_apu)).then_some(rba_cfg.pages);
+                        let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+                        let rba_p = (has_idx && rba_cfg.active_for(c, plan_copy.cold_kv_bytes(c), avail, is_apu)).then_some(rba_cfg.pages);
                         free.saturating_sub(fixed + plan_copy.vram_for_cap(c, rba_p, pb))
                     })
                 }
@@ -1483,19 +1551,29 @@ impl Qwen4VkExec {
         let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
         let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
-                let ctx = p.vram_for_cap(cap, None, pb);
+                let rba_p = (idx_dim > 0 && rba_tier != crate::rba_kv::RbaTier::Off).then_some(rba_cfg.pages);
+                let ctx_mem = p.vram_for_cap(cap, rba_p, pb);
+                let rba_l2 = if rba_tier == crate::rba_kv::RbaTier::Nvme {
+                    rba_nvme_cfg.ram_policy.min_bytes
+                } else {
+                    0
+                };
                 t.effective_free_bytes()
-                    .saturating_sub((512 << 20) + vision + p.min_resident() + ctx + mtp_vram + mtp_gtt)
+                    .saturating_sub((512 << 20) + vision + p.min_resident() + ctx_mem + rba_l2 + mtp_vram + mtp_gtt)
             }
             (Some(p), Some(t)) if t.gtt_total_bytes > 0 => {
-                let cold_kv = if rba_active { p.cold_kv_bytes(cap) } else { 0 };
-                free_host.saturating_sub(host_reserve + mtp_gtt + cold_kv)
+                let rba_host = match rba_tier {
+                    crate::rba_kv::RbaTier::Gtt => p.cold_kv_bytes(cap),
+                    crate::rba_kv::RbaTier::Nvme => rba_nvme_cfg.ram_policy.min_bytes,
+                    crate::rba_kv::RbaTier::Off => 0,
+                };
+                free_host.saturating_sub(host_reserve + mtp_gtt + rba_host)
             }
             (_, Some(t)) if t.gtt_total_bytes > 0 => free_host.saturating_sub(host_reserve + mtp_gtt),
-            _ if disk_mode != DiskCacheMode::Off => {
+            _ if disk_mode != DiskCacheMode::Off || rba_tier != crate::rba_kv::RbaTier::Off => {
                 // On Windows without amdgpu telemetry, WDDM caps shared GPU memory at ~50% of physical RAM;
-                // apply that conservative cap here so `OCAK_EXPERT_DISK_CACHE=auto` detects spill accurately
-                // without changing default planning when the option is off.
+                // apply that conservative cap here (and reserve room for `cold_kv` / `rba_nvme` L2) so
+                // neither DiskCache nor RBA over-commits WDDM shared memory.
                 #[cfg(windows)]
                 let host_cap = {
                     let hm = ocak_sysfs::amdgpu::host_memory();
@@ -1504,8 +1582,12 @@ impl Qwen4VkExec {
                 };
                 #[cfg(not(windows))]
                 let host_cap = free_host;
-                let cold_kv = plan.as_ref().filter(|_| rba_active).map_or(0, |p| p.cold_kv_bytes(cap));
-                host_cap.saturating_sub(host_reserve + mtp_gtt + cold_kv)
+                let rba_host = match rba_tier {
+                    crate::rba_kv::RbaTier::Gtt => plan.as_ref().map_or(0, |p| p.cold_kv_bytes(cap)),
+                    crate::rba_kv::RbaTier::Nvme => rba_nvme_cfg.ram_policy.min_bytes,
+                    crate::rba_kv::RbaTier::Off => 0,
+                };
+                host_cap.saturating_sub(host_reserve + mtp_gtt + rba_host)
             }
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         });
@@ -1598,12 +1680,12 @@ impl Qwen4VkExec {
                     idx,
                 } => {
                     let kv_bytes = ((n_pages * page_words) as u64 * 4).max(16);
-                    let kv = if rba_active {
-                        ctx.create_gtt_buffer(kv_bytes).map_err(be)?
-                    } else {
-                        ctx.create_device_buffer(kv_bytes).map_err(be)?
+                    let kv = match rba_tier {
+                        crate::rba_kv::RbaTier::Nvme => ctx.create_device_buffer(16).map_err(be)?,
+                        crate::rba_kv::RbaTier::Gtt => ctx.create_gtt_buffer(kv_bytes).map_err(be)?,
+                        crate::rba_kv::RbaTier::Off => ctx.create_device_buffer(kv_bytes).map_err(be)?,
                     };
-                    let rba = if rba_active && idx.is_some() {
+                    let rba = if rba_tier != crate::rba_kv::RbaTier::Off && idx.is_some() {
                         Some(Box::new(crate::rba_kv::RbaGpuBank::new(&ctx, rba_cfg.pages, n_pages, page_words)?))
                     } else {
                         None
@@ -1780,6 +1862,12 @@ impl Qwen4VkExec {
             )),
             Err(_) => None,
         };
+        let (rba_nvme, rba_nvme_bufs) = if rba_tier == crate::rba_kv::RbaTier::Nvme {
+            let (st, sb) = Self::build_rba_nvme(&ctx, n_full_idx, page_words * 4, pb_pad, rba_cfg.pages, &rba_nvme_cfg)?;
+            (Some(st), Some(sb))
+        } else {
+            (None, None)
+        };
         let mut ex = Self {
             cpu,
             ctx,
@@ -1874,23 +1962,39 @@ impl Qwen4VkExec {
             is_last,
             handed: Vec::new(),
             rba_cfg,
-            rba_active,
+            rba_tier,
+            rba_nvme_cfg,
+            rba_nvme,
+            rba_nvme_bufs,
+            rba_nvme_dense_synced: vec![0; n_full_idx],
+            rba_nvme_slice: vec![0; n_full_idx],
             is_apu,
             pooled_f16,
             rba_inval_from: None,
             rba_last_pos: 0,
+            seq_written_pos: 0,
+            in_slot_op: false,
+            rba_nvme_hinted,
             verify_pos0: 0,
             rba_prof_steps: 0,
         };
-        if rba_active {
+        if rba_tier != crate::rba_kv::RbaTier::Off {
             let n_full = ex
                 .layers
                 .iter()
                 .filter(|l| matches!(l.mixer, GMixer::Full { rba: Some(_), .. }))
                 .count();
             let bank_mib = (n_full as u64 * rba_cfg.pages as u64 * page_words as u64 * 4) >> 20;
+            let cold_desc = match &ex.rba_nvme {
+                Some(st) => format!(
+                    "cold KV on NVMe (L2 {} MiB, direct={})",
+                    st.l2_capacity_bytes() >> 20,
+                    st.direct_active()
+                ),
+                None => "cold KV in GTT".to_string(),
+            };
             eprintln!(
-                "ocak: qwen4exp RBA KV bank active ({} pages/layer = {} MiB VRAM across {n_full} full layers, cold KV in GTT, pooled={})",
+                "ocak: qwen4exp RBA KV bank active ({} pages/layer = {} MiB VRAM across {n_full} full layers, {cold_desc}, pooled={})",
                 rba_cfg.pages,
                 bank_mib,
                 if pooled_f16 { "f16" } else { "f32" }
@@ -1924,9 +2028,9 @@ impl Qwen4VkExec {
         }
     }
 
-    /// True while any multi-slot sequence state is allocated.
+    /// True while any multi-slot sequence state is allocated (or temporarily taken out for growth).
     fn slot_mode(&self) -> bool {
-        self.slots.iter().any(Option::is_some)
+        self.in_slot_op || self.slots.iter().any(Option::is_some)
     }
 
     /// Makes room for `need` tokens (a request reached past the capacity): `grow` to the next tier.
@@ -1978,8 +2082,62 @@ impl Qwen4VkExec {
         }
     }
 
+    #[inline]
+    fn rba_active(&self) -> bool {
+        self.rba_tier != crate::rba_kv::RbaTier::Off
+    }
+
+    fn build_rba_nvme(
+        ctx: &Arc<VkContext>,
+        n_full: usize,
+        page_bytes: usize,
+        pb_pad: usize,
+        rba_pages: usize,
+        cfg: &crate::rba_nvme::RbaNvmeConfig,
+    ) -> Result<(crate::rba_nvme::RbaNvmeStore, RbaNvmeBufs), EngineError> {
+        let store = crate::rba_nvme::RbaNvmeStore::new(n_full, page_bytes, cfg)?;
+        let disk_stride = store.disk_stride();
+        let stage_pages = (pb_pad.div_ceil(16) + 2).max(rba_pages);
+        let misses = ctx
+            .create_shared_buffer(((1 + 2 * crate::rba_kv::RBA_MAX_PAGES) * 4) as u64)
+            .map_err(be)?;
+        let stage = ctx.create_shared_buffer((stage_pages * disk_stride) as u64).map_err(be)?;
+        let tail = ctx.create_shared_buffer((n_full.max(1) * 2 * page_bytes) as u64).map_err(be)?;
+        let bufs = RbaNvmeBufs {
+            misses,
+            stage,
+            stage_pages,
+            tail,
+            overflow_stage: None,
+            miss_pages: Vec::with_capacity(crate::rba_kv::RBA_MAX_PAGES),
+            ov_pages: Vec::with_capacity(crate::rba_kv::RBA_MAX_MISSES),
+            ov_served_pages: 0,
+        };
+        Ok((store, bufs))
+    }
+
+    fn rba_tier_for_cap(&self, cap: usize) -> crate::rba_kv::RbaTier {
+        let (_, idx_dim, _, _) = self.cpu.idx_params();
+        if idx_dim == 0 || self.slot_mode() {
+            return crate::rba_kv::RbaTier::Off;
+        }
+        let n_full = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, GMixer::Full { idx: Some(_), .. }))
+            .count();
+        if n_full == 0 {
+            return crate::rba_kv::RbaTier::Off;
+        }
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
+        let cold_kv = (cap.div_ceil(16) as u64 + 1) * n_full as u64 * page_bytes;
+        let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+        self.rba_cfg.tier_for(cap, cold_kv, avail, self.is_apu)
+    }
+
     fn mark_rba_inval(&mut self, from_page: u32) {
-        if self.rba_active {
+        if self.rba_active() {
             self.rba_inval_from = Some(self.rba_inval_from.map_or(from_page, |p| p.min(from_page)));
         }
     }
@@ -2002,15 +2160,44 @@ impl Qwen4VkExec {
         }
         let mib_total = agg.pcie_bytes(page_bytes) as f64 / (1024.0 * 1024.0);
         let mib_per_step = if agg.steps > 0 { mib_total / agg.steps as f64 } else { 0.0 };
-        eprintln!(
-            "ocak: RBA[{tag}]: {:.2}% hit ({} hits, {} misses, {} refreshes over {} steps, {n_banks} layers, {:.2} MiB/tok PCIe)",
-            agg.hit_rate() * 100.0,
-            agg.hits,
-            agg.misses,
-            agg.refreshes,
-            agg.steps,
-            mib_per_step
-        );
+        if let Some(store) = &self.rba_nvme {
+            let ns = store.stats();
+            let nvme_ms_per_step = if agg.steps > 0 {
+                (ns.l3_time_s * 1e3) / agg.steps as f64
+            } else {
+                0.0
+            };
+            let ov_served = self.rba_nvme_bufs.as_ref().map_or(0, |b| b.ov_served_pages);
+            eprintln!(
+                "ocak: RBA[{tag}]: {:.2}% L1 hit ({} hits, {} misses, {} refreshes over {} steps, {n_banks} layers, {:.2} MiB/tok PCIe) | NVMe: {:.1}% L2 RAM hit ({} RAM, {} L3 reads/{} ops {:.1} MiB, {:.2} ms/step, L2={} MiB, {} wr, {} ov, zc={})",
+                agg.hit_rate() * 100.0,
+                agg.hits,
+                agg.misses,
+                agg.refreshes,
+                agg.steps,
+                mib_per_step,
+                ns.l2_hit_rate() * 100.0,
+                ns.ram_hits(),
+                ns.l3_reads,
+                ns.l3_ops,
+                ns.l3_bytes as f64 / (1024.0 * 1024.0),
+                nvme_ms_per_step,
+                store.l2_capacity_bytes() >> 20,
+                ns.writes_pages,
+                ov_served,
+                store.zero_copy_active(),
+            );
+        } else {
+            eprintln!(
+                "ocak: RBA[{tag}]: {:.2}% hit ({} hits, {} misses, {} refreshes over {} steps, {n_banks} layers, {:.2} MiB/tok PCIe)",
+                agg.hit_rate() * 100.0,
+                agg.hits,
+                agg.misses,
+                agg.refreshes,
+                agg.steps,
+                mib_per_step
+            );
+        }
     }
 
     /// Gives VRAM back after a long request: moves to the smaller capacity `new_cap` and the expert placement a fresh load
@@ -2020,6 +2207,9 @@ impl Qwen4VkExec {
         let old_cap = self.cap;
         self.mark_rba_inval(0);
         self.rba_last_pos = 0;
+        self.seq_written_pos = 0;
+        self.rba_nvme_dense_synced.fill(0);
+        self.rba_nvme_slice.fill(0);
         // Reset first: if anything below fails, the next `ensure_cap` rebuilds every buffer for the tier it needs.
         self.cap = 256;
         self.resize_buffers(new_cap)?;
@@ -2369,6 +2559,9 @@ impl Qwen4VkExec {
     /// - `allow_l1_grow`: only enabled at request boundaries or when idle (never mid-generation).
     /// - `force`: bypasses routine polling intervals (still respects L1 replan cooldown unless emergency).
     fn adapt_memory(&mut self, allow_l1_grow: bool, force: bool) -> Result<(), EngineError> {
+        if let Some(st) = self.rba_nvme.as_mut() {
+            st.adapt_memory(force);
+        }
         let Some(ds) = self.disk_store.as_mut() else {
             return Ok(());
         };
@@ -2465,10 +2658,10 @@ impl Qwen4VkExec {
             None => dgpu_free(&self.ctx),
         };
         let disk_mode = self.disk_store.is_some();
-        let want_rba = self.cpu.idx_params().1 > 0 && self.rba_cfg.active_for(new_cap, self.is_apu);
+        let want_rba = self.rba_tier_for_cap(new_cap) != crate::rba_kv::RbaTier::Off;
         let mut live_cap_budget: Option<u64> = None;
         if let (Some(p), Some(free_now)) = (self.mem_plan(self.pb), free_now) {
-            let old_vram = p.vram_for_cap(old_cap, self.rba_active.then_some(self.rba_cfg.pages), self.pb);
+            let old_vram = p.vram_for_cap(old_cap, self.rba_active().then_some(self.rba_cfg.pages), self.pb);
             let new_vram = p.vram_for_cap(new_cap, want_rba.then_some(self.rba_cfg.pages), self.pb);
             let delta = new_vram.saturating_sub(old_vram);
             let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
@@ -2536,7 +2729,7 @@ impl Qwen4VkExec {
         self.gs.pi.cache_off = saved_cache_off;
         result?;
         self.cap = new_cap;
-        if self.rba_active {
+        if self.rba_active() {
             if let Some(ds) = self.disk_store.as_mut() {
                 ds.adapt_memory(true);
             }
@@ -2548,57 +2741,250 @@ impl Qwen4VkExec {
     fn resize_buffers(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let ctx = Arc::clone(&self.ctx);
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
-        let (_, idx_dim, _, _) = self.cpu.idx_params();
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let page_bytes = page_words as u64 * 4;
         let new_pages = (new_cap.div_ceil(16) + 1) as u64;
         let pooled_bytes = self.pooled_bytes_for(new_cap);
         let gtt = self.seq_gtt;
-        let want_rba = idx_dim > 0 && !self.slot_mode() && !gtt && self.rba_cfg.active_for(new_cap, self.is_apu);
+        let old_tier = self.rba_tier;
+        let want_tier = self.rba_tier_for_cap(new_cap);
+        let want_rba = want_tier != crate::rba_kv::RbaTier::Off;
         let rba_pages = self.rba_cfg.pages;
-        let was_rba = self.rba_active;
-        let kv_gtt = gtt || want_rba;
-        for l in &mut self.layers {
-            if let GMixer::Full { kv, idx, rba, .. } = &mut l.mixer {
-                let layer_had_rba = rba.is_some();
-                if !want_rba && layer_had_rba {
-                    // Release the VRAM bank before moving KV back into VRAM (shrink path).
-                    *rba = None;
-                }
-                regrow_in_heap(&ctx, kv, new_pages * page_bytes, false, kv_gtt, want_rba != layer_had_rba)?;
-                if let Some(ix) = idx {
-                    // `ix.raw` is a fixed-size ring buffer (`raw_ring_toks`) and never needs resizing.
-                    regrow_in(&ctx, &mut ix.pooled, pooled_bytes, true, gtt)?;
-                }
-                if want_rba && idx.is_some() {
-                    if let Some(bank) = rba.as_mut() {
-                        bank.grow_pt(&ctx, new_pages as usize)?;
+
+        if want_tier == crate::rba_kv::RbaTier::Nvme {
+            let n_full = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, GMixer::Full { idx: Some(_), .. }))
+                .count();
+            if self.rba_nvme.is_none() {
+                let (st, sb) = Self::build_rba_nvme(&ctx, n_full, page_bytes as usize, self.pb_pad, rba_pages, &self.rba_nvme_cfg)?;
+                self.rba_nvme = Some(st);
+                self.rba_nvme_bufs = Some(sb);
+                self.rba_nvme_dense_synced = vec![0; n_full];
+                self.rba_nvme_slice = vec![0; n_full];
+            }
+            let live_tokens = self.seq_written_pos;
+            let live_pages = live_tokens.div_ceil(16);
+            let last_partial = (live_tokens & 15) != 0;
+            let store = self.rba_nvme.as_mut().expect("rba_nvme initialized");
+            let mut mig_buf: Vec<u8> = Vec::new();
+            let mut fi = 0usize;
+            for l in &mut self.layers {
+                if let GMixer::Full { kv, idx, rba, .. } = &mut l.mixer {
+                    let has_idx = idx.is_some();
+                    if has_idx {
+                        // Migrate live pages from VRAM/GTT `kv` into `RbaNvmeStore` (idempotent if already 16-byte dummy).
+                        let avail_pages = (kv.size() / page_bytes) as usize;
+                        if avail_pages > 0 {
+                            let copy_pages = live_pages.min(avail_pages);
+                            if copy_pages > 0 {
+                                let chunk_max = 128usize;
+                                mig_buf.resize(chunk_max * page_bytes as usize, 0);
+                                let mut p0 = 0usize;
+                                while p0 < copy_pages {
+                                    let cnt = (copy_pages - p0).min(chunk_max);
+                                    let bytes = cnt * page_bytes as usize;
+                                    ctx.download(kv, p0 as u64 * page_bytes, &mut mig_buf[..bytes]).map_err(be)?;
+                                    let chunk_partial = last_partial && (p0 + cnt == copy_pages);
+                                    store.ingest_prefill_chunk(
+                                        fi,
+                                        p0 as u32,
+                                        &mig_buf[..bytes],
+                                        cnt,
+                                        page_bytes as usize,
+                                        chunk_partial,
+                                    )?;
+                                    p0 += cnt;
+                                }
+                            }
+                            *kv = ctx.create_device_buffer(16).map_err(be)?;
+                        }
+                        if let Some(ix) = idx {
+                            regrow_in(&ctx, &mut ix.pooled, pooled_bytes, true, gtt)?;
+                        }
+                        if let Some(bank) = rba.as_mut() {
+                            bank.grow_pt(&ctx, new_pages as usize)?;
+                        } else {
+                            *rba = Some(Box::new(crate::rba_kv::RbaGpuBank::new(
+                                &ctx,
+                                rba_pages,
+                                new_pages as usize,
+                                page_words,
+                            )?));
+                        }
+                        fi += 1;
                     } else {
-                        *rba = Some(Box::new(crate::rba_kv::RbaGpuBank::new(
-                            &ctx,
-                            rba_pages,
-                            new_pages as usize,
-                            page_words,
-                        )?));
+                        regrow_in(&ctx, kv, new_pages * page_bytes, false, gtt)?;
+                    }
+                }
+            }
+            self.rba_nvme_dense_synced.fill(0);
+            if old_tier == crate::rba_kv::RbaTier::Off {
+                self.mark_rba_inval(0);
+            }
+        } else {
+            if old_tier == crate::rba_kv::RbaTier::Nvme {
+                // Returning from NVMe tier (e.g. `shrink()` on fresh conversation): release L2 RAM & temp files.
+                self.rba_nvme = None;
+                self.rba_nvme_bufs = None;
+                self.rba_nvme_dense_synced.fill(0);
+            }
+            let kv_gtt = gtt || want_tier == crate::rba_kv::RbaTier::Gtt;
+            for l in &mut self.layers {
+                if let GMixer::Full { kv, idx, rba, .. } = &mut l.mixer {
+                    let layer_had_rba = rba.is_some();
+                    if !want_rba && layer_had_rba {
+                        // Release the VRAM bank before moving KV back into VRAM (shrink path).
+                        *rba = None;
+                    }
+                    let force_move = (want_tier == crate::rba_kv::RbaTier::Gtt) != (old_tier == crate::rba_kv::RbaTier::Gtt)
+                        || old_tier == crate::rba_kv::RbaTier::Nvme;
+                    regrow_in_heap(&ctx, kv, new_pages * page_bytes, false, kv_gtt, force_move)?;
+                    if let Some(ix) = idx {
+                        // `ix.raw` is a fixed-size ring buffer (`raw_ring_toks`) and never needs resizing.
+                        regrow_in(&ctx, &mut ix.pooled, pooled_bytes, true, gtt)?;
+                    }
+                    if want_rba && idx.is_some() {
+                        if let Some(bank) = rba.as_mut() {
+                            bank.grow_pt(&ctx, new_pages as usize)?;
+                        } else {
+                            *rba = Some(Box::new(crate::rba_kv::RbaGpuBank::new(
+                                &ctx,
+                                rba_pages,
+                                new_pages as usize,
+                                page_words,
+                            )?));
+                        }
                     }
                 }
             }
         }
-        if want_rba && !was_rba {
+        if want_tier != old_tier && want_rba {
             let n_full = self
                 .layers
                 .iter()
                 .filter(|l| matches!(l.mixer, GMixer::Full { rba: Some(_), .. }))
                 .count();
             let bank_mib = (n_full as u64 * rba_pages as u64 * page_bytes) >> 20;
+            let cold_desc = match &self.rba_nvme {
+                Some(st) => format!(
+                    "cold KV on NVMe (L2 {} MiB, direct={})",
+                    st.l2_capacity_bytes() >> 20,
+                    st.direct_active()
+                ),
+                None => "cold KV in GTT".to_string(),
+            };
             eprintln!(
-                "ocak: qwen4exp RBA KV bank activated at {new_cap} tokens ({rba_pages} pages/layer = {bank_mib} MiB VRAM, cold KV in GTT)"
+                "ocak: qwen4exp RBA KV bank activated at {new_cap} tokens ({rba_pages} pages/layer = {bank_mib} MiB VRAM, {cold_desc})"
             );
         }
-        self.rba_active = want_rba;
+        if !self.rba_nvme_hinted && !self.slot_mode() && want_tier != crate::rba_kv::RbaTier::Nvme {
+            let n_full = self
+                .layers
+                .iter()
+                .filter(|l| matches!(l.mixer, GMixer::Full { idx: Some(_), .. }))
+                .count();
+            let cold_kv = new_pages * n_full as u64 * page_bytes;
+            let avail = ocak_sysfs::amdgpu::host_memory().available_bytes;
+            if n_full > 0 && self.rba_cfg.nvme_hint_needed(new_cap, cold_kv, avail, self.is_apu) {
+                eprintln!(
+                    "ocak: Qwen4 KV at {new_cap} tokens needs {} MiB; set OCAK_RBA_COLD=nvme to spill cold KV pages to temporary NVMe files",
+                    cold_kv >> 20
+                );
+                self.rba_nvme_hinted = true;
+            }
+        }
+        self.rba_tier = want_tier;
         regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb_pad) * 12) as u64, true, gtt)?;
         let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap, usize::max);
         self.fit_scratch(scratch)
+    }
+
+    /// Disables the RBA tier before entering multi-slot mode, materializing any live NVMe KV pages
+    /// into full-sized normal KV buffers so `swap_seq` and `rec_full_rows` always see real buffers.
+    fn leave_rba_for_slots(&mut self) -> Result<(), EngineError> {
+        if !self.rba_active() {
+            return Ok(());
+        }
+        if self.rba_tier == crate::rba_kv::RbaTier::Gtt {
+            for l in &mut self.layers {
+                if let GMixer::Full { rba, .. } = &mut l.mixer {
+                    *rba = None;
+                }
+            }
+            self.rba_tier = crate::rba_kv::RbaTier::Off;
+            self.rba_inval_from = None;
+            self.rba_last_pos = 0;
+            return Ok(());
+        }
+        if let Some(store) = self.rba_nvme.as_ref() {
+            store.flush_async()?;
+        }
+        let ctx = Arc::clone(&self.ctx);
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let cap_pages = self.cap.div_ceil(16) + 1;
+        let kv_bytes = cap_pages as u64 * page_bytes as u64;
+        let n_full = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.mixer, GMixer::Full { idx: Some(_), .. }))
+            .count();
+        let total_kv = n_full as u64 * kv_bytes;
+        let alloc_kvs = |gtt: bool| -> Result<Vec<Buffer>, EngineError> {
+            let mut out = Vec::with_capacity(n_full);
+            for _ in 0..n_full {
+                let b = if gtt {
+                    ctx.create_gtt_buffer(kv_bytes)
+                } else {
+                    ctx.create_device_buffer(kv_bytes)
+                }
+                .map_err(be)?;
+                out.push(b);
+            }
+            Ok(out)
+        };
+        let new_kvs = if self.seq_gtt || !vram_fits(&ctx, total_kv) {
+            alloc_kvs(true)?
+        } else {
+            alloc_kvs(false).or_else(|_| alloc_kvs(true))?
+        };
+        let live_pages = self.seq_written_pos.div_ceil(16).min(cap_pages);
+        if live_pages > 0 {
+            if let Some(store) = self.rba_nvme.as_mut() {
+                let chunk_max = 128usize;
+                let mut mig_buf = vec![0u8; chunk_max.min(live_pages) * page_bytes];
+                for (fi, dst_kv) in new_kvs.iter().enumerate() {
+                    let mut p0 = 0usize;
+                    while p0 < live_pages {
+                        let cnt = (live_pages - p0).min(chunk_max);
+                        for i in 0..cnt {
+                            let off = i * page_bytes;
+                            store.read_page_into(fi, (p0 + i) as u32, &mut mig_buf[off..off + page_bytes])?;
+                        }
+                        ctx.upload(dst_kv, (p0 * page_bytes) as u64, &mig_buf[..cnt * page_bytes])
+                            .map_err(be)?;
+                        p0 += cnt;
+                    }
+                }
+            }
+        }
+        let mut kv_iter = new_kvs.into_iter();
+        for l in &mut self.layers {
+            if let GMixer::Full { kv, idx: Some(_), rba, .. } = &mut l.mixer {
+                *kv = kv_iter.next().expect("n_full matches");
+                *rba = None;
+            }
+        }
+        self.rba_nvme = None;
+        self.rba_nvme_bufs = None;
+        self.rba_nvme_dense_synced.fill(0);
+        self.rba_nvme_slice.fill(0);
+        self.rba_tier = crate::rba_kv::RbaTier::Off;
+        self.rba_inval_from = None;
+        self.rba_last_pos = 0;
+        Ok(())
     }
 
     /// Exchanges the working sequence's state with `s` (buffer handles only).
@@ -2641,6 +3027,7 @@ impl Qwen4VkExec {
             swap(&mut m.cap, &mut ms.cap);
         }
         swap(&mut self.pending_mtp_warm, &mut s.pending_warm);
+        swap(&mut self.seq_written_pos, &mut s.written_pos);
         self.mark_rba_inval(0);
         self.rba_last_pos = 0;
     }
@@ -2869,6 +3256,7 @@ impl Qwen4VkExec {
             cpu: Default::default(),
             mtp,
             pending_warm: Vec::new(),
+            written_pos: 0,
         })
     }
 
@@ -2897,7 +3285,9 @@ impl Qwen4VkExec {
         let r = if need > set.cap && set.cap < self.max_ctx {
             self.swap_seq(&mut set);
             let want = self.tier_for(need);
+            self.in_slot_op = true;
             let r = self.grow(want);
+            self.in_slot_op = false;
             self.swap_seq(&mut set);
             r
         } else {
@@ -4138,6 +4528,623 @@ impl Qwen4VkExec {
         rec.barrier();
     }
 
+    /// Fetches `total` resolved `(logical_page, bank_slot)` entries listed in `bufs.misses` from
+    /// `store` (active_tail -> in_flight -> L2 RAM -> parallel L3 NVMe) into `bufs.stage` and admits
+    /// them into `bank.bank` via `rba_admit_staged` (chunked if `total > bufs.stage_pages`).
+    fn admit_nvme_misses<'a>(
+        ctx: &'a Arc<VkContext>,
+        mut rec: ocak_vk::Recorder<'a>,
+        store: &mut crate::rba_nvme::RbaNvmeStore,
+        bufs: &mut RbaNvmeBufs,
+        bank: &crate::rba_kv::RbaGpuBank,
+        fi: usize,
+        total: usize,
+    ) -> Result<ocak_vk::Recorder<'a>, EngineError> {
+        if total == 0 {
+            return Ok(rec);
+        }
+        bufs.miss_pages.clear();
+        for j in 0..total {
+            bufs.miss_pages.push(bufs.misses.word((1 + 2 * j) * 4));
+        }
+        let disk_stride = store.disk_stride();
+        let stride_vec4 = (disk_stride / 16) as u32;
+        let cap = bufs.stage_pages.max(1);
+        let mut off = 0usize;
+        while off < total {
+            let chunk = (total - off).min(cap);
+            store.fetch_misses_to_stage(fi, &bufs.miss_pages[off..off + chunk], bufs.stage.bytes_mut())?;
+            rec.rba_admit_staged(
+                &bufs.misses.buf,
+                &bufs.stage.buf,
+                &bank.bank,
+                bank.page_vec4,
+                stride_vec4,
+                off as u32,
+                chunk as u32,
+            );
+            off += chunk;
+            if off < total {
+                // Flush before reusing `bufs.stage` for the remaining misses.
+                rec.finish_and_wait().map_err(be)?;
+                rec = ctx.try_begin().map_err(be)?;
+                rec.set_defer_barriers(defer_barriers());
+            }
+        }
+        rec.barrier();
+        Ok(rec)
+    }
+
+    /// Phase 2 NVMe cold KV path for a full-attention layer (`il`, full-layer index `fi`).
+    /// Keeps VRAM KV fixed in `bank.bank` and host RAM bounded in `RbaNvmeStore` (0 MiB `kv_cold` GTT)
+    /// while remaining 100% bit-exact with direct VRAM `attn_sparse` across dense chunk 0, sparse
+    /// prefill (adaptive sub-slicing on overflow), single-token decode, and `bt = 2..4` verify.
+    #[allow(clippy::too_many_arguments)]
+    fn run_full_nvme<'a>(
+        &mut self,
+        ctx: &'a Arc<VkContext>,
+        mut rec: ocak_vk::Recorder<'a>,
+        il: usize,
+        fi: usize,
+        pos0: usize,
+        bt: u32,
+        rope0: u32,
+        mrope: bool,
+    ) -> Result<ocak_vk::Recorder<'a>, EngineError> {
+        let (_, _, n_head, n_kv, hd, n_rot) = self.cpu.dims();
+        let (eps, base) = self.cpu.eps_base();
+        let secs = self.cpu.rope_sections().map(|v| v as u32);
+        let (ih, idim, itop, kpool) = self.cpu.idx_params();
+        let (nh, nkv, hdu) = (n_head as u32, n_kv as u32, hd as u32);
+        let top_pool = (itop / kpool.max(1)) as u32;
+        let has_idx = matches!(self.layers[il].mixer, GMixer::Full { idx: Some(_), .. });
+        let sparse = has_idx && pos0 + bt as usize > top_pool as usize * kpool + kpool - 1 && std::env::var("OCAK_QWEN4_DENSE").is_err();
+        let raw_ring = self.raw_ring_toks();
+        let page_bytes = ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let p_lo = (pos0 >> 4) as u32;
+        let p_hi = ((pos0 + bt as usize - 1) >> 4) as u32;
+        let n_dirty = (p_hi - p_lo + 1) as usize;
+        let last_partial = ((pos0 + bt as usize) & 15) != 0;
+        let pos_rel = (pos0 & 15) as u32;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let use_tail = bt <= 4;
+        let tail_off = fi * 2 * page_bytes;
+
+        // If `pos0` lands mid-page, pre-populate slot 0 of the `kv_write` staging buffer with the
+        // existing partial page so `kv_write` preserves tokens `0 .. (pos0 & 15)`.
+        if !use_tail && pos_rel != 0 {
+            // Ensure no earlier layer's `rba_admit_staged` in `rec` is still reading `stage`.
+            rec.finish_and_wait().map_err(be)?;
+            rec = ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(defer_barriers());
+        }
+        if !sparse && self.rba_nvme_dense_synced.get(fi).copied().unwrap_or(0) < p_lo {
+            // Restore earlier dense pages `0..p_lo` into `bank.bank` (e.g. after `load_sequence` or migration).
+            rec.finish_and_wait().map_err(be)?;
+            let store = self.rba_nvme.as_mut().expect("rba_nvme");
+            let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                unreachable!()
+            };
+            let mut tmp = vec![0u8; page_bytes];
+            for pg in 0..p_lo {
+                store.read_page_into(fi, pg, &mut tmp)?;
+                ctx.upload(&bank.bank, pg as u64 * page_bytes as u64, &tmp).map_err(be)?;
+            }
+            if let Some(s) = self.rba_nvme_dense_synced.get_mut(fi) {
+                *s = p_lo;
+            }
+            rec = ctx.try_begin().map_err(be)?;
+            rec.set_defer_barriers(defer_barriers());
+        }
+        if pos_rel != 0 {
+            let store = self.rba_nvme.as_mut().expect("rba_nvme");
+            let bufs = self.rba_nvme_bufs.as_mut().expect("rba_nvme_bufs");
+            if use_tail {
+                store.read_page_into(fi, p_lo, &mut bufs.tail.bytes_mut()[tail_off..tail_off + page_bytes])?;
+            } else {
+                store.read_page_into(fi, p_lo, &mut bufs.stage.bytes_mut()[..page_bytes])?;
+            }
+        }
+
+        // Phase A: Q/K/V projections, norms, RoPE, staged `kv_write`, and indexer projections/pooling/top-k.
+        {
+            let GMixer::Full {
+                q,
+                k,
+                v,
+                q_norm,
+                k_norm,
+                idx,
+                rba,
+                ..
+            } = &self.layers[il].mixer
+            else {
+                unreachable!()
+            };
+            let bank = rba.as_ref().expect("RBA bank required in NVMe mode");
+            let b = &self.b;
+            let bufs = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs");
+
+            Self::mm(&mut rec, q, 0, q.m, &b.mixed, &b.q_full, bt);
+            Self::mm(&mut rec, k, 0, k.m, &b.mixed, &b.k, bt);
+            Self::mm(&mut rec, v, 0, v.m, &b.mixed, &b.v, bt);
+            rec.barrier();
+            rec.split_qg_batch(&b.q_full, &b.q, &b.g, nh, hdu, bt);
+            rec.barrier();
+            rec.rms_norm_heads_batch(&b.q, 0, q_norm, nh, hdu, eps, bt);
+            rec.rms_norm_heads_batch(&b.k, 0, k_norm, nkv, hdu, eps, bt);
+            rec.barrier();
+            if mrope {
+                rec.rope_imrope_batch(&b.q, 0, &b.k, 0, &b.rope_pos, nh, nkv, hdu, n_rot as u32, secs, false, base, bt);
+            } else if bt == 1 {
+                rec.rope(&b.q, 0, &b.k, 0, nh, nkv, hdu, n_rot as u32, rope0, base, 1);
+            } else {
+                rec.rope_ext_batch(&b.q, 0, &b.k, 0, &b.factors, false, nh, nkv, hdu, n_rot as u32, rope0, base, 1, bt);
+            }
+            rec.barrier();
+
+            let (write_buf, write_word_off, write_byte_off) = if use_tail {
+                (&bufs.tail.buf, (tail_off / 4) as u64, tail_off as u64)
+            } else {
+                (&bufs.stage.buf, 0u64, 0u64)
+            };
+            if bt == 1 {
+                rec.kv_write(&b.k, 0, &b.v, 0, write_buf, write_word_off, &b.pt, 0, pos_rel, nkv * hdu, hdu);
+            } else {
+                rec.kv_write_batch(&b.k, 0, &b.v, 0, write_buf, write_word_off, &b.pt, 0, pos_rel, nkv * hdu, hdu, bt);
+            }
+            rec.barrier();
+
+            if !sparse {
+                // Dense mode (`pos0 + bt <= 2051` -> `<= 129` pages): mirror into `bank.bank` at identity pages
+                // and run full VRAM dense attention immediately.
+                rec.copy_buf_region(
+                    write_buf,
+                    write_byte_off,
+                    &bank.bank,
+                    p_lo as u64 * page_bytes as u64,
+                    (n_dirty * page_bytes) as u64,
+                );
+                rec.barrier();
+            }
+
+            if let Some(ix) = idx {
+                let (ihu, idu, kp) = (ih as u32, idim as u32, kpool as u32);
+                Self::mm(&mut rec, &ix.k_proj, 0, ix.k_proj.m, &b.mixed, &b.idx_k, bt);
+                if sparse {
+                    Self::mm(&mut rec, &ix.q_proj, 0, ix.q_proj.m, &b.mixed, &b.idx_q, bt);
+                }
+                rec.barrier();
+                Self::rec_write_idx_raw(&mut rec, &b.idx_k, 0, &ix.raw, pos0, bt as usize, idim, raw_ring);
+                if sparse {
+                    rec.rms_norm_heads_batch(&b.idx_q, 0, &ix.q_norm, ihu, idu, eps, bt);
+                }
+                rec.barrier();
+                if sparse {
+                    if mrope {
+                        rec.rope_imrope_batch(
+                            &b.idx_q,
+                            0,
+                            &b.idx_k,
+                            0,
+                            &b.rope_pos,
+                            ihu,
+                            1,
+                            idu,
+                            n_rot as u32,
+                            secs,
+                            false,
+                            base,
+                            bt,
+                        );
+                    } else if bt == 1 {
+                        rec.rope(&b.idx_q, 0, &b.idx_k, 0, ihu, 1, idu, n_rot as u32, rope0, base, 1);
+                    } else {
+                        rec.rope_ext_batch(
+                            &b.idx_q,
+                            0,
+                            &b.idx_k,
+                            0,
+                            &b.factors,
+                            false,
+                            ihu,
+                            1,
+                            idu,
+                            n_rot as u32,
+                            rope0,
+                            base,
+                            1,
+                            bt,
+                        );
+                    }
+                }
+                let (b_lo, b_hi) = (pos0 / kpool, (pos0 + bt as usize) / kpool);
+                if b_hi > b_lo {
+                    rec.idx_pool_ext(
+                        &ix.raw,
+                        &ix.k_norm,
+                        &ix.pooled,
+                        &b.pos3_all,
+                        b_lo as u32,
+                        (b_hi - b_lo) as u32,
+                        kp,
+                        idu,
+                        n_rot as u32,
+                        base,
+                        eps,
+                        [secs[0], secs[1], secs[2]],
+                        raw_ring as u32,
+                        self.pooled_f16,
+                    );
+                }
+                rec.barrier();
+                if sparse {
+                    let stride = (self.cap / kpool + 8) as u32;
+                    let wscale = 1.0 / (idim as f32).sqrt();
+                    rec.idx_topk_ext(
+                        &b.idx_q,
+                        &ix.pooled,
+                        &b.idx_score,
+                        &b.idx_ids,
+                        &b.idx_cnt,
+                        pos0 as u32,
+                        kp,
+                        top_pool,
+                        ihu,
+                        idu,
+                        stride,
+                        wscale,
+                        bt,
+                        self.pooled_f16,
+                    );
+                    rec.barrier();
+                }
+            }
+
+            if !sparse {
+                let GMixer::Full { o, .. } = &self.layers[il].mixer else {
+                    unreachable!()
+                };
+                if bt >= 16 {
+                    rec.attention_prefill(&b.q, 0, &bank.bank, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+                } else {
+                    rec.attention_tokens(&b.q, 0, &bank.bank, 0, &b.pt, 0, &b.attn, 0, nh, nkv, hdu, pos0 as u32, 0, bt);
+                }
+                rec.barrier();
+                rec.mul_sigmoid(&b.attn, &b.g, bt * nh * hdu);
+                rec.barrier();
+                Self::mm(&mut rec, o, 0, o.m, &b.attn, &b.block, bt);
+                rec.barrier();
+            } else if use_tail {
+                let max_bt = self.rba_cfg.max_batch_for(top_pool as usize).max(1) as u32;
+                rec.rba_resolve_checked(
+                    &b.idx_ids,
+                    &b.idx_cnt,
+                    &bank.pt_vram,
+                    &bank.state,
+                    &bufs.misses.buf,
+                    pos0 as u32,
+                    0,
+                    bt,
+                    kpool as u32,
+                    top_pool,
+                    bank.n_slots,
+                    bank.cap_pages,
+                    p_lo,
+                    p_hi,
+                    u32::from(bt > max_bt),
+                );
+            } else {
+                // Sparse prefill: invalidate any bank slots in this chunk's written range before sub-slicing.
+                rec.rba_invalidate(&bank.pt_vram, &bank.state, p_lo, bank.n_slots, bank.cap_pages);
+            }
+        }
+
+        // Synchronize once to read written KV pages (and `misses[0]` for decode/verify).
+        rec.finish_and_wait().map_err(be)?;
+
+        // Ingest newly written KV pages into `RbaNvmeStore`.
+        {
+            let store = self.rba_nvme.as_mut().expect("rba_nvme");
+            let bufs = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs");
+            if use_tail {
+                store.ingest_decode_pages(fi, p_lo, &bufs.tail.bytes()[tail_off..], n_dirty, page_bytes, last_partial)?;
+            } else {
+                store.ingest_prefill_chunk(fi, p_lo, bufs.stage.bytes(), n_dirty, page_bytes, last_partial)?;
+            }
+        }
+
+        rec = ctx.try_begin().map_err(be)?;
+        rec.set_defer_barriers(defer_barriers());
+
+        if !sparse {
+            if let Some(s) = self.rba_nvme_dense_synced.get_mut(fi) {
+                *s = (*s).max(p_hi + 1);
+            }
+            // Dense path wrote identity pages directly into `bank.bank`, so reset `pt_vram` when entering sparse.
+            self.mark_rba_inval(0);
+            return Ok(rec);
+        }
+
+        // Sparse path remaps `bank.bank` slots via LRFU, overwriting identity dense pages `0..129`.
+        if let Some(s) = self.rba_nvme_dense_synced.get_mut(fi) {
+            *s = 0;
+        }
+
+        // Phase B (sparse): resolve/admit misses from L2 RAM + L3 NVMe into `bank.bank`, then pure-VRAM `attn_sparse`.
+        let max_bt = self.rba_cfg.max_batch_for(top_pool as usize).max(1) as u32;
+        if use_tail {
+            let raw_total = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs").misses.word(0);
+            if raw_total != u32::MAX {
+                let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                    unreachable!()
+                };
+                let store = self.rba_nvme.as_mut().expect("rba_nvme");
+                let bufs = self.rba_nvme_bufs.as_mut().expect("rba_nvme_bufs");
+                rec = Self::admit_nvme_misses(ctx, rec, store, bufs, bank, fi, raw_total as usize)?;
+                rec.attn_sparse_slice(
+                    &self.b.q,
+                    &bank.bank,
+                    0,
+                    &bank.pt_vram,
+                    &self.b.idx_ids,
+                    &self.b.idx_cnt,
+                    &self.b.attn,
+                    0,
+                    nh,
+                    nkv,
+                    hdu,
+                    pos0 as u32,
+                    kpool as u32,
+                    top_pool,
+                    scale,
+                    bt,
+                    true,
+                );
+            } else {
+                // Rare `bt = 3..4` verify overflow: `pt_vram`/`state` untouched; invalidate dirty pages and split.
+                {
+                    let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                        unreachable!()
+                    };
+                    rec.rba_invalidate(&bank.pt_vram, &bank.state, p_lo, bank.n_slots, bank.cap_pages);
+                    rec.barrier();
+                }
+                let mut sub = 0u32;
+                let mut cur_slice = (bt / 2).max(max_bt);
+                while sub < bt {
+                    let mut len = cur_slice.min(bt - sub);
+                    loop {
+                        {
+                            let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                                unreachable!()
+                            };
+                            let bufs = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs");
+                            rec.rba_resolve_checked(
+                                &self.b.idx_ids,
+                                &self.b.idx_cnt,
+                                &bank.pt_vram,
+                                &bank.state,
+                                &bufs.misses.buf,
+                                pos0 as u32 + sub,
+                                sub,
+                                len,
+                                kpool as u32,
+                                top_pool,
+                                bank.n_slots,
+                                bank.cap_pages,
+                                1,
+                                0,
+                                u32::from(len > max_bt),
+                            );
+                        }
+                        rec.finish_and_wait().map_err(be)?;
+                        let total = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs").misses.word(0);
+                        rec = ctx.try_begin().map_err(be)?;
+                        rec.set_defer_barriers(defer_barriers());
+                        if total == u32::MAX && len > max_bt {
+                            len = (len / 2).max(max_bt);
+                            cur_slice = len;
+                            continue;
+                        }
+                        let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                            unreachable!()
+                        };
+                        let store = self.rba_nvme.as_mut().expect("rba_nvme");
+                        let bufs = self.rba_nvme_bufs.as_mut().expect("rba_nvme_bufs");
+                        rec = Self::admit_nvme_misses(ctx, rec, store, bufs, bank, fi, total as usize)?;
+                        rec.attn_sparse_slice(
+                            &self.b.q,
+                            &bank.bank,
+                            0,
+                            &bank.pt_vram,
+                            &self.b.idx_ids,
+                            &self.b.idx_cnt,
+                            &self.b.attn,
+                            sub,
+                            nh,
+                            nkv,
+                            hdu,
+                            pos0 as u32 + sub,
+                            kpool as u32,
+                            top_pool,
+                            scale,
+                            len,
+                            true,
+                        );
+                        rec.barrier();
+                        break;
+                    }
+                    sub += len;
+                }
+            }
+        } else {
+            // Sparse prefill (`bt > 4`): staged-overflow 64-token slicing (`overflow_mode = 2`)
+            // admits up to `n_untouched` misses into VRAM and serves any remaining misses of the
+            // slice from `overflow_stage` (`0x80000000 | k`), clearing the temporary `pt_vram` tags
+            // immediately after `attn_sparse_rba_from`. AIMD halving still protects against extreme
+            // slices exceeding `RBA_MAX_MISSES` (1536 unique misses).
+            let init_slice = (self.rba_cfg.prefill_slice as u32).max(max_bt);
+            let mut cur_slice = self
+                .rba_nvme_slice
+                .get(fi)
+                .copied()
+                .filter(|&s| s >= max_bt && s <= init_slice)
+                .unwrap_or(init_slice);
+            let mut clean_streak = 0u32;
+            let mut probe_after = 4u32;
+            let mut probing = false;
+            let mut sub = 0u32;
+            while sub < bt {
+                let mut len = cur_slice.min(bt - sub);
+                let mut overflowed = false;
+                loop {
+                    {
+                        let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                            unreachable!()
+                        };
+                        let bufs = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs");
+                        rec.rba_resolve_checked(
+                            &self.b.idx_ids,
+                            &self.b.idx_cnt,
+                            &bank.pt_vram,
+                            &bank.state,
+                            &bufs.misses.buf,
+                            pos0 as u32 + sub,
+                            sub,
+                            len,
+                            kpool as u32,
+                            top_pool,
+                            bank.n_slots,
+                            bank.cap_pages,
+                            1,
+                            0,
+                            if len > max_bt { 2 } else { 0 },
+                        );
+                    }
+                    rec.finish_and_wait().map_err(be)?;
+                    let total = self.rba_nvme_bufs.as_ref().expect("rba_nvme_bufs").misses.word(0);
+                    rec = ctx.try_begin().map_err(be)?;
+                    rec.set_defer_barriers(defer_barriers());
+                    if total == u32::MAX && len > max_bt {
+                        len = (len / 2).max(max_bt);
+                        cur_slice = len;
+                        overflowed = true;
+                        continue;
+                    }
+                    let total_usize = total as usize;
+                    let GMixer::Full { rba: Some(bank), .. } = &self.layers[il].mixer else {
+                        unreachable!()
+                    };
+                    let store = self.rba_nvme.as_mut().expect("rba_nvme");
+                    let bufs = self.rba_nvme_bufs.as_mut().expect("rba_nvme_bufs");
+                    // Split resolved entries: VRAM admits (`slot < 0x80000000`) always precede
+                    // temporary tagged overflow entries (`slot = 0x80000000 | k`).
+                    let mut n_admit = 0usize;
+                    bufs.ov_pages.clear();
+                    for j in 0..total_usize {
+                        let slot = bufs.misses.word((2 + 2 * j) * 4);
+                        if slot < 0x8000_0000 {
+                            debug_assert!(bufs.ov_pages.is_empty());
+                            n_admit += 1;
+                        } else {
+                            let pg = bufs.misses.word((1 + 2 * j) * 4);
+                            bufs.ov_pages.push(pg);
+                        }
+                    }
+                    let n_ov = bufs.ov_pages.len();
+                    if n_admit > 0 {
+                        rec = Self::admit_nvme_misses(ctx, rec, store, bufs, bank, fi, n_admit)?;
+                    }
+                    if n_ov > 0 {
+                        if bufs.overflow_stage.is_none() {
+                            let ov_bytes = (crate::rba_kv::RBA_MAX_MISSES * page_bytes) as u64;
+                            bufs.overflow_stage = Some(ctx.create_shared_buffer(ov_bytes).map_err(be)?);
+                        }
+                        let ov_stage = bufs.overflow_stage.as_mut().expect("overflow_stage initialized");
+                        store.fetch_misses_packed(fi, &bufs.ov_pages, ov_stage.bytes_mut())?;
+                        bufs.ov_served_pages += n_ov as u64;
+                        rec.attn_sparse_rba_from(
+                            &self.b.q,
+                            &bank.bank,
+                            &ov_stage.buf,
+                            0,
+                            &bank.pt_vram,
+                            &self.b.idx_ids,
+                            &self.b.idx_cnt,
+                            &self.b.attn,
+                            sub,
+                            nh,
+                            nkv,
+                            hdu,
+                            pos0 as u32 + sub,
+                            kpool as u32,
+                            top_pool,
+                            scale,
+                            len,
+                            false,
+                        );
+                        rec.barrier();
+                        rec.rba_clear_overflow(&bank.pt_vram, &bufs.misses.buf, n_admit as u32, n_ov as u32, bank.cap_pages);
+                        rec.barrier();
+                    } else {
+                        rec.attn_sparse_slice(
+                            &self.b.q,
+                            &bank.bank,
+                            0,
+                            &bank.pt_vram,
+                            &self.b.idx_ids,
+                            &self.b.idx_cnt,
+                            &self.b.attn,
+                            sub,
+                            nh,
+                            nkv,
+                            hdu,
+                            pos0 as u32 + sub,
+                            kpool as u32,
+                            top_pool,
+                            scale,
+                            len,
+                            false,
+                        );
+                        rec.barrier();
+                    }
+                    break;
+                }
+                sub += len;
+                if overflowed {
+                    probe_after = if probing { (probe_after * 2).min(32) } else { 4 };
+                    clean_streak = 0;
+                    probing = false;
+                } else {
+                    if probing {
+                        probe_after = 4;
+                        probing = false;
+                    }
+                    clean_streak += 1;
+                    if sub < bt && cur_slice < init_slice && clean_streak >= probe_after {
+                        cur_slice = (cur_slice * 2).min(init_slice);
+                        clean_streak = 0;
+                        probing = true;
+                    }
+                }
+            }
+            if let Some(slot) = self.rba_nvme_slice.get_mut(fi) {
+                *slot = cur_slice;
+            }
+        }
+
+        let GMixer::Full { o, .. } = &self.layers[il].mixer else {
+            unreachable!()
+        };
+        rec.barrier();
+        rec.mul_sigmoid(&self.b.attn, &self.b.g, bt * nh * hdu);
+        rec.barrier();
+        Self::mm(&mut rec, o, 0, o.m, &self.b.attn, &self.b.block, bt);
+        rec.barrier();
+        Ok(rec)
+    }
+
     fn row_set(&self, r: &RowSeq) -> &SeqSet {
         self.slots[r.slot].as_ref().expect("multi-slot row without a sequence state")
     }
@@ -5225,17 +6232,27 @@ impl Qwen4VkExec {
                 rec.update(&self.b.ple_e, 0, bytemuck::cast_slice(&pe));
             }
         }
+        // Track exact written frontier for VRAM/GTT -> NVMe migration on `grow` (also handles rollbacks).
+        if !multi {
+            self.seq_written_pos = pos0 + tokens.len();
+        }
         // Keep the RBA VRAM KV bank strictly coherent with `kv_cold` across prefill chunks, rollbacks,
         // and backwards position jumps without extra submits.
-        if !multi && self.rba_active {
+        if !multi && self.rba_active() {
             let (_, _, itop, kpool) = self.cpu.idx_params();
             let kpool = kpool.max(1);
             let top_pool = itop / kpool;
             let will_use_rba = pos0 + tokens.len() > top_pool * kpool + kpool - 1
                 && std::env::var("OCAK_QWEN4_DENSE").is_err()
-                && (tokens.len() <= self.rba_cfg.max_batch_for(top_pool) || self.rba_cfg.prefill_slice > 0);
+                && (self.rba_nvme.is_some() || tokens.len() <= self.rba_cfg.max_batch_for(top_pool) || self.rba_cfg.prefill_slice > 0);
             if pos0 < self.rba_last_pos {
                 self.mark_rba_inval((pos0 >> 4) as u32);
+                if let Some(store) = self.rba_nvme.as_mut() {
+                    store.rollback_to(pos0)?;
+                }
+                for s in &mut self.rba_nvme_dense_synced {
+                    *s = (*s).min((pos0 >> 4) as u32);
+                }
             }
             if will_use_rba {
                 if let Some(from_page) = self.rba_inval_from.take() {
@@ -5374,24 +6391,32 @@ impl Qwen4VkExec {
                 }
             }
             self.rec_hc_mix(&mut rec, &l.hc_attn, &self.b.inj_a, bt);
-            match &l.mixer {
-                GMixer::Linear { .. } if multi => self.rec_linear_rows(&mut rec, l, lin_idx),
-                GMixer::Linear { .. } => {
-                    let snap = self.ver.as_ref().filter(|_| self.vbt >= 2).map(|v| &v.snaps[lin_idx]);
-                    self.rec_linear(&mut rec, l, bt, snap)
+            let full_is_nvme = !multi && self.rba_nvme.is_some() && matches!(self.layers[il].mixer, GMixer::Full { rba: Some(_), .. });
+            if full_is_nvme {
+                rec = self.run_full_nvme(&ctx, rec, il, full_idx, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope)?;
+                full_idx += 1;
+            } else {
+                let l = &self.layers[il];
+                match &l.mixer {
+                    GMixer::Linear { .. } if multi => self.rec_linear_rows(&mut rec, l, lin_idx),
+                    GMixer::Linear { .. } => {
+                        let snap = self.ver.as_ref().filter(|_| self.vbt >= 2).map(|v| &v.snaps[lin_idx]);
+                        self.rec_linear(&mut rec, l, bt, snap)
+                    }
+                    GMixer::Full { .. } if multi => self.rec_full_rows(&mut rec, l, full_idx),
+                    GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope),
                 }
-                GMixer::Full { .. } if multi => self.rec_full_rows(&mut rec, l, full_idx),
-                GMixer::Full { .. } => self.rec_full(&mut rec, l, pos0, bt, self.chunk_rope0 as u32, self.chunk_mrope),
-            }
-            match &l.mixer {
-                GMixer::Linear { .. } => lin_idx += 1,
-                GMixer::Full { .. } => full_idx += 1,
+                match &l.mixer {
+                    GMixer::Linear { .. } => lin_idx += 1,
+                    GMixer::Full { .. } => full_idx += 1,
+                }
             }
             rec.hc_combine_batch(&self.b.res, &self.b.block, &self.b.inj_a, nn, st, bt);
             rec.barrier();
             if il + 1 == n_layers && no_reader {
                 break; // nothing after the last mixer feeds the state
             }
+            let l = &self.layers[il];
             self.rec_hc_mix(&mut rec, &l.hc_ffn, &self.b.inj_f, bt);
             let fused = bt == 1 && l.exp.is_some();
             if fused {
@@ -5569,7 +6594,7 @@ impl Qwen4VkExec {
                 let _ = f.flush();
             }
             laps[7] = t_start.elapsed().as_secs_f64(); // GPU ran the rest, logits read back
-            if self.rba_cfg.prof && self.rba_active && bt == 1 {
+            if self.rba_cfg.prof && self.rba_active() && bt == 1 {
                 self.rba_prof_steps += 1;
                 if self.rba_prof_steps.is_multiple_of(32) {
                     self.log_rba_stats("decode");
@@ -5656,7 +6681,7 @@ impl Qwen4VkExec {
 
 impl Drop for Qwen4VkExec {
     fn drop(&mut self) {
-        if self.rba_cfg.prof && self.rba_active {
+        if self.rba_cfg.prof && self.rba_active() {
             self.log_rba_stats("final");
         }
     }
@@ -5687,6 +6712,15 @@ impl Executor for Qwen4VkExec {
             Ok(())
         } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
             self.shrink(want)?;
+            if let Some(ds) = self.disk_store.as_mut() {
+                ds.adapt_memory(true);
+            }
+            Ok(())
+        } else if !self.slot_mode() && self.rba_tier != self.rba_tier_for_cap(self.cap) {
+            if fresh {
+                self.seq_written_pos = 0;
+            }
+            self.grow(self.cap)?;
             if let Some(ds) = self.disk_store.as_mut() {
                 ds.adapt_memory(true);
             }
@@ -5723,6 +6757,12 @@ impl Executor for Qwen4VkExec {
         if self.slots[id].is_some() {
             return Ok(true);
         }
+        if self.rba_active() {
+            if let Err(e) = self.leave_rba_for_slots() {
+                eprintln!("ocak: qwen4exp slot {id} could not leave RBA tier: {e}");
+                return Ok(false);
+            }
+        }
         match self.new_seq(slot_cap0().min(self.max_ctx)) {
             Ok(set) => {
                 if set.gtt {
@@ -5757,7 +6797,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
-        if len == 0 || len > self.cap {
+        if len == 0 || len > self.cap || self.rba_nvme.is_some() {
             return Ok(false);
         }
         let cap = len.next_multiple_of(16);
@@ -5782,11 +6822,45 @@ impl Executor for Qwen4VkExec {
         };
         self.ensure_cap(len + 1)?;
         self.copy_seq(&set, false)?;
+        if let Some(store) = self.rba_nvme.as_mut() {
+            // Parked sequence KV buffers reside in `set.full`; ingest them into `RbaNvmeStore`.
+            let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+            let page_bytes = ocak_vk::kv_page_words(n_kv, hd) * 4;
+            let live_pages = len.div_ceil(16);
+            let last_partial = (len & 15) != 0;
+            store.reset()?;
+            let mut mig_buf = vec![0u8; 128 * page_bytes];
+            let (mut full_i, mut nvme_fi) = (0usize, 0usize);
+            for l in &self.layers {
+                if let GMixer::Full { idx, .. } = &l.mixer {
+                    let src_kv = &set.full[full_i].0;
+                    full_i += 1;
+                    if idx.is_some() {
+                        let copy_pages = live_pages.min((src_kv.size() as usize) / page_bytes);
+                        let mut p0 = 0usize;
+                        while p0 < copy_pages {
+                            let cnt = (copy_pages - p0).min(128);
+                            let nbytes = cnt * page_bytes;
+                            self.ctx
+                                .download(src_kv, (p0 * page_bytes) as u64, &mut mig_buf[..nbytes])
+                                .map_err(be)?;
+                            let chunk_partial = last_partial && (p0 + cnt == copy_pages);
+                            store.ingest_prefill_chunk(nvme_fi, p0 as u32, &mig_buf[..nbytes], cnt, page_bytes, chunk_partial)?;
+                            p0 += cnt;
+                        }
+                        nvme_fi += 1;
+                    }
+                }
+            }
+        }
         let mut cpu = set.cpu;
         self.cpu.swap_state(&mut cpu);
         self.pending_mtp_warm.clear();
         self.mark_rba_inval(0);
         self.rba_last_pos = 0;
+        self.seq_written_pos = len;
+        self.rba_nvme_dense_synced.fill(0);
+        self.rba_nvme_slice.fill(0);
         Ok(true)
     }
 
@@ -5836,11 +6910,60 @@ impl Executor for Qwen4VkExec {
         out.write_all(&bytes.to_le_bytes()).map_err(io)?;
         out.write_all(bytemuck::cast_slice(&toks)).map_err(io)?;
         let mut piece = vec![0u8; SEQ_PIECE];
-        for (buf, n) in parts {
-            for at in (0..n).step_by(SEQ_PIECE) {
-                let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
-                self.ctx.download(buf, at, p).map_err(be)?;
-                out.write_all(p).map_err(io)?;
+        if let (None, Some(store)) = (set, self.rba_nvme.as_ref()) {
+            let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+            let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+            let page_bytes = ocak_vk::kv_page_words(n_kv, hd) * 4;
+            let kv_pages = len.div_ceil(16);
+            let raw_ring = self.raw_ring_toks();
+            let elem_bytes = self.pooled_elem_bytes();
+            let mut page_buf = vec![0u8; page_bytes];
+            let mut fi = 0usize;
+            let write_buf = |buf: &Buffer, n: u64, piece: &mut [u8], out: &mut dyn std::io::Write| -> Result<(), EngineError> {
+                for at in (0..n).step_by(SEQ_PIECE) {
+                    let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                    self.ctx.download(buf, at, p).map_err(be)?;
+                    out.write_all(p).map_err(io)?;
+                }
+                Ok(())
+            };
+            for l in &self.layers {
+                match &l.mixer {
+                    GMixer::Full { kv, idx, .. } => {
+                        if idx.is_some() {
+                            for pg in 0..kv_pages as u32 {
+                                store.read_page_snapshot(fi, pg, &mut page_buf)?;
+                                out.write_all(&page_buf).map_err(io)?;
+                            }
+                            fi += 1;
+                        } else {
+                            write_buf(kv, (kv_pages * page_bytes) as u64, &mut piece, out)?;
+                        }
+                        if let Some(ix) = idx {
+                            write_buf(&ix.raw, (len.min(raw_ring) * idx_dim * 4) as u64, &mut piece, out)?;
+                            write_buf(
+                                &ix.pooled,
+                                (len.div_ceil(kpool.max(1)) * idx_dim * elem_bytes) as u64,
+                                &mut piece,
+                                out,
+                            )?;
+                        }
+                    }
+                    GMixer::Linear { conv_state, ssm_state, .. } => {
+                        write_buf(conv_state, conv_state.size(), &mut piece, out)?;
+                        write_buf(ssm_state, ssm_state.size(), &mut piece, out)?;
+                    }
+                }
+            }
+            write_buf(&self.b.pos3_all, (len * 12) as u64, &mut piece, out)?;
+            write_buf(&self.b.ple_hist, self.b.ple_hist.size(), &mut piece, out)?;
+        } else {
+            for (buf, n) in parts {
+                for at in (0..n).step_by(SEQ_PIECE) {
+                    let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                    self.ctx.download(buf, at, p).map_err(be)?;
+                    out.write_all(p).map_err(io)?;
+                }
             }
         }
         Ok(true)
@@ -5871,11 +6994,69 @@ impl Executor for Qwen4VkExec {
             return Ok(false);
         }
         let mut piece = vec![0u8; SEQ_PIECE];
-        for (buf, n) in self.seq_parts(None, len) {
-            for at in (0..n).step_by(SEQ_PIECE) {
-                let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
-                from.read_exact(p).map_err(io)?;
-                self.ctx.upload(buf, at, p).map_err(be)?;
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, idx_dim, _, kpool) = self.cpu.idx_params();
+        let raw_ring = self.raw_ring_toks();
+        let elem_bytes = self.pooled_elem_bytes();
+        if let Some(store) = self.rba_nvme.as_mut() {
+            let page_bytes = ocak_vk::kv_page_words(n_kv, hd) * 4;
+            let kv_pages = len.div_ceil(16);
+            let last_partial = (len & 15) != 0;
+            let chunk_pages = 128usize;
+            let mut kv_buf = vec![0u8; chunk_pages * page_bytes];
+            let ctx = Arc::clone(&self.ctx);
+            store.reset()?;
+            let mut fi = 0usize;
+            let read_upload = |buf: &Buffer, n: u64, piece: &mut [u8], from: &mut dyn std::io::Read| -> Result<(), EngineError> {
+                for at in (0..n).step_by(SEQ_PIECE) {
+                    let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                    from.read_exact(p).map_err(io)?;
+                    ctx.upload(buf, at, p).map_err(be)?;
+                }
+                Ok(())
+            };
+            for l in &self.layers {
+                match &l.mixer {
+                    GMixer::Full { kv, idx, .. } => {
+                        if idx.is_some() {
+                            let mut p0 = 0usize;
+                            while p0 < kv_pages {
+                                let cnt = (kv_pages - p0).min(chunk_pages);
+                                let nbytes = cnt * page_bytes;
+                                from.read_exact(&mut kv_buf[..nbytes]).map_err(io)?;
+                                let chunk_partial = last_partial && (p0 + cnt == kv_pages);
+                                store.ingest_prefill_chunk(fi, p0 as u32, &kv_buf[..nbytes], cnt, page_bytes, chunk_partial)?;
+                                p0 += cnt;
+                            }
+                            fi += 1;
+                        } else {
+                            read_upload(kv, (kv_pages * page_bytes) as u64, &mut piece, from)?;
+                        }
+                        if let Some(ix) = idx {
+                            read_upload(&ix.raw, (len.min(raw_ring) * idx_dim * 4) as u64, &mut piece, from)?;
+                            read_upload(
+                                &ix.pooled,
+                                (len.div_ceil(kpool.max(1)) * idx_dim * elem_bytes) as u64,
+                                &mut piece,
+                                from,
+                            )?;
+                        }
+                    }
+                    GMixer::Linear { conv_state, ssm_state, .. } => {
+                        read_upload(conv_state, conv_state.size(), &mut piece, from)?;
+                        read_upload(ssm_state, ssm_state.size(), &mut piece, from)?;
+                    }
+                }
+            }
+            read_upload(&self.b.pos3_all, (len * 12) as u64, &mut piece, from)?;
+            read_upload(&self.b.ple_hist, self.b.ple_hist.size(), &mut piece, from)?;
+        } else {
+            for (buf, n) in self.seq_parts(None, len) {
+                for at in (0..n).step_by(SEQ_PIECE) {
+                    let p = &mut piece[..(n - at).min(SEQ_PIECE as u64) as usize];
+                    from.read_exact(p).map_err(io)?;
+                    self.ctx.upload(buf, at, p).map_err(be)?;
+                }
             }
         }
         // Only text conversations are kept, so every position's RoPE triple is the plain one, not one of the last sequence.
@@ -5884,6 +7065,8 @@ impl Executor for Qwen4VkExec {
         self.pending_mtp_warm.clear();
         self.mark_rba_inval(0);
         self.rba_last_pos = 0;
+        self.seq_written_pos = len;
+        self.rba_nvme_dense_synced.fill(0);
         Ok(true)
     }
 
@@ -5903,6 +7086,12 @@ impl Executor for Qwen4VkExec {
         self.cpu.reset_state();
         self.mark_rba_inval(0);
         self.rba_last_pos = 0;
+        self.seq_written_pos = 0;
+        self.rba_nvme_dense_synced.fill(0);
+        self.rba_nvme_slice.fill(0);
+        if let Some(store) = self.rba_nvme.as_mut() {
+            store.reset()?;
+        }
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
             .map_err(be)?;
@@ -6006,6 +7195,13 @@ impl Executor for Qwen4VkExec {
         let rollback_pos = self.verify_pos0 + k + 1;
         self.mark_rba_inval((rollback_pos >> 4) as u32);
         self.rba_last_pos = rollback_pos;
+        self.seq_written_pos = rollback_pos;
+        for s in &mut self.rba_nvme_dense_synced {
+            *s = (*s).min((rollback_pos >> 4) as u32);
+        }
+        if let Some(store) = self.rba_nvme.as_mut() {
+            store.rollback_to(rollback_pos)?;
+        }
         let v = self.ver.as_ref().unwrap();
         let mut rec = self.ctx.try_begin().map_err(be)?;
         let mut li = 0;
@@ -6297,7 +7493,20 @@ impl Executor for Qwen4VkExec {
         if !hist.is_empty() {
             self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
         }
+        let n_toks = toks.len();
         self.cpu.cpu_restore(toks, &[]);
+        if n_toks < self.seq_written_pos {
+            let p_lo = (n_toks >> 4) as u32;
+            self.seq_written_pos = n_toks;
+            if self.rba_active() {
+                self.mark_rba_inval(p_lo);
+                self.rba_last_pos = n_toks;
+                if let Some(store) = self.rba_nvme.as_mut() {
+                    store.rollback_to(n_toks)?;
+                }
+                self.rba_nvme_dense_synced.fill(0);
+            }
+        }
         Ok(true)
     }
 
@@ -6664,6 +7873,130 @@ mod tests {
             "the block was pooled from other tokens' keys"
         );
         assert!(maxdiff(ex.logits(), &logits) < 1e-3);
+    }
+
+    /// Multi-slot handover and concurrent decode when the NVMe RBA tier is enabled:
+    /// 1) A live sparse sequence prefilled + decoded on the solo NVMe tier hands over cleanly into a slot
+    ///    by materializing its KV pages into real buffers and disabling NVMe while slots are active;
+    /// 2) Four concurrent sequences (including one growing past its initial 2048-token slot capacity and
+    ///    one sparse 2300-token sequence) reproduce solo NVMe logits across batched and single-slot steps;
+    /// 3) Once all slots close, `reserve_context` cleanly re-engages the NVMe tier for subsequent solo runs.
+    #[test]
+    #[ignore = "needs a Qwen4 GGUF"]
+    fn nvme_multi_slot_handover_matches_solo() {
+        let Some(g) = model() else { return };
+        let rba_cfg = crate::rba_kv::RbaConfig {
+            mode: crate::rba_kv::RbaMode::Force,
+            cold_mode: crate::rba_nvme::RbaColdMode::Nvme,
+            pages: crate::rba_kv::RBA_DEFAULT_PAGES,
+            prefill_slice: crate::rba_kv::RBA_DEFAULT_PREFILL_SLICE,
+            prof: false,
+            vram: 0,
+        };
+        let mut ex = Qwen4VkExec::new_with_rba(g, 4096, rba_cfg).unwrap();
+        assert_eq!(ex.rba_tier, crate::rba_kv::RbaTier::Nvme);
+        assert!(ex.rba_nvme.is_some());
+        ex.pb_lend = 0;
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let pt: Vec<u32> = Vec::new();
+        let mk = |n: usize, seed: u32| -> Vec<u32> { (0..n as u32).map(|i| 1000 + (i * 7919 + seed * 104729) % 60000).collect() };
+        let prompts = [mk(40, 1), mk(2300, 2), mk(17, 3), mk(2036, 4)];
+        let steps = 8;
+        let teach = |p: usize, t: usize| 3000 + (p as u32 * 977 + t as u32 * 131) % 30000;
+
+        // Solo reference on the NVMe tier.
+        let mut solo: Vec<Vec<Vec<f32>>> = Vec::new();
+        for (pi, p) in prompts.iter().enumerate() {
+            ex.reset_recurrent().unwrap();
+            ex.forward_batch(p, 0, &pt, out).unwrap();
+            let mut ls = vec![ex.logits().to_vec()];
+            for t in 0..steps {
+                ex.forward(teach(pi, t), p.len() + t, &pt, out).unwrap();
+                ls.push(ex.logits().to_vec());
+            }
+            solo.push(ls);
+        }
+
+        // Hand over a live sparse solo NVMe sequence (prompts[1], 2300 + 1 tokens) directly into slot 1.
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompts[1], 0, &pt, out).unwrap();
+        assert!(maxdiff(ex.logits(), &solo[1][0]) < 1e-3, "live solo NVMe prefill differs");
+        ex.forward(teach(1, 0), prompts[1].len(), &pt, out).unwrap();
+        assert!(maxdiff(ex.logits(), &solo[1][1]) < 1e-3, "live solo NVMe t=0 differs");
+        assert!(ex.rba_nvme.is_some());
+        assert!(ex.slot_state_alloc(1).unwrap());
+        assert_eq!(ex.rba_tier, crate::rba_kv::RbaTier::Off);
+        assert!(ex.rba_nvme.is_none());
+        ex.slot_state_save(1).unwrap();
+
+        // Prefill + step t=0 for the other three slots while NVMe remains off.
+        for pi in [0usize, 2, 3] {
+            assert!(ex.slot_state_alloc(pi).unwrap());
+            assert_eq!(ex.rba_tier, crate::rba_kv::RbaTier::Off);
+            assert!(ex.rba_nvme.is_none());
+            ex.reset_recurrent().unwrap();
+            ex.forward_batch(&prompts[pi], 0, &pt, out).unwrap();
+            assert!(maxdiff(ex.logits(), &solo[pi][0]) < 1e-3, "slot {pi} prefill differs");
+            ex.forward(teach(pi, 0), prompts[pi].len(), &pt, out).unwrap();
+            assert!(maxdiff(ex.logits(), &solo[pi][1]) < 1e-3, "slot {pi} t=0 differs");
+            ex.slot_state_save(pi).unwrap();
+        }
+
+        // Step all 4 slots concurrently (t=1..steps), mixing batched multi-slot and single-slot steps.
+        let mut worst = 0f32;
+        for t in 1..steps {
+            assert_eq!(ex.rba_tier, crate::rba_kv::RbaTier::Off);
+            assert!(ex.rba_nvme.is_none());
+            if t == 3 {
+                for (pi, p) in prompts.iter().enumerate() {
+                    ex.slot_state_load(pi).unwrap();
+                    ex.forward(teach(pi, t), p.len() + t, &pt, out).unwrap();
+                    ex.slot_state_save(pi).unwrap();
+                    let d = maxdiff(ex.logits(), &solo[pi][t + 1]);
+                    assert!(d < 1e-3, "t={t} slot {pi} (single) differs: {d}");
+                }
+                continue;
+            }
+            let st: Vec<SlotStep<'_>> = prompts
+                .iter()
+                .enumerate()
+                .map(|(pi, p)| SlotStep {
+                    token: teach(pi, t),
+                    pos: p.len() + t,
+                    page_table: &pt,
+                    rec_slot: pi,
+                    rope_delta: 0,
+                    swa_lease: 0,
+                })
+                .collect();
+            let ls = ex.forward_multi_slot(&st).unwrap().expect("multi-slot supported");
+            for (pi, l) in ls.iter().enumerate() {
+                let d = maxdiff(l, &solo[pi][t + 1]);
+                worst = worst.max(d);
+                eprintln!(
+                    "t={t} slot {pi}: max |diff| {d:.4}, argmax {} vs {}",
+                    argmax(l),
+                    argmax(&solo[pi][t + 1])
+                );
+                assert_eq!(argmax(l), argmax(&solo[pi][t + 1]), "argmax differs at t={t} slot {pi}");
+            }
+        }
+        assert!(worst < 0.5, "NVMe multi-slot logits diverge: {worst}");
+
+        // Drain all slots and confirm the solo path re-enables the NVMe tier cleanly.
+        for pi in 0..prompts.len() {
+            ex.slot_state_free(pi);
+        }
+        ex.reserve_context(256, true).unwrap();
+        assert_eq!(ex.rba_tier, crate::rba_kv::RbaTier::Nvme);
+        assert!(ex.rba_nvme.is_some());
+        ex.reset_recurrent().unwrap();
+        ex.forward_batch(&prompts[0], 0, &pt, out).unwrap();
+        ex.forward(teach(0, 0), prompts[0].len(), &pt, out).unwrap();
+        assert!(maxdiff(ex.logits(), &solo[0][1]) < 1e-3, "post-slot solo NVMe differs");
     }
 
     /// Multi-slot decode reproduces solo decode: four sequences prefilled into slots, then stepped together with

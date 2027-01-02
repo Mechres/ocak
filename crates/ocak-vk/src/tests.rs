@@ -2130,6 +2130,316 @@ fn vk_rba_bank_matches_direct_attn_sparse_bit_exact() {
     assert_eq!(o4_ref, o4_rba, "split-K RBA verify (bt=4) with bank overflow must be bit-exact");
 }
 
+/// Phase 2 NVMe primitives: `rba_resolve_checked(..., abort_on_overflow = true)` must return
+/// `u32::MAX` with zero mutation to `pt_vram` or `state` when a slice exceeds bank capacity,
+/// and after splitting the slice, `rba_admit_staged` with 4K-aligned source stride + `attn_sparse_slice`
+/// must match direct `attn_sparse` bit-for-bit.
+#[test]
+fn vk_rba_abort_on_overflow_and_staged_admit_bit_exact() {
+    let c = ctx();
+    if !c.has_fp16() {
+        return;
+    }
+    let (nh, nkv, hd, kpool) = (16usize, 2usize, 256usize, 4usize);
+    let n_pages = 32usize;
+    let n_slots = 6usize;
+    let page_words = kv_page_words(nkv, hd);
+    let page_bytes = page_words * 4;
+    let disk_stride_bytes = page_bytes.next_multiple_of(4096);
+    assert!(disk_stride_bytes > page_bytes || disk_stride_bytes.is_multiple_of(4096));
+    let page_vec4 = (page_words / 4) as u32;
+    let stride_vec4 = (disk_stride_bytes / 16) as u32;
+
+    let mut rng = Lcg(0x0BAD_C0DE_5678_9ABC);
+    let n_tok = 360usize;
+    let k_all: Vec<f32> = (0..n_tok * nkv * hd).map(|_| rng.f()).collect();
+    let v_all: Vec<f32> = (0..n_tok * nkv * hd).map(|_| rng.f()).collect();
+    let mk = |words: usize| c.create_device_buffer((words * 4).max(16) as u64).unwrap();
+    let b_k = mk(k_all.len());
+    let b_v = mk(v_all.len());
+    let b_kv_cold = mk(n_pages * page_words);
+    let b_pt_id = mk(n_pages);
+    c.upload(&b_k, 0, bytemuck::cast_slice(&k_all)).unwrap();
+    c.upload(&b_v, 0, bytemuck::cast_slice(&v_all)).unwrap();
+    let pt_id: Vec<u32> = (0..n_pages as u32).collect();
+    c.upload(&b_pt_id, 0, bytemuck::cast_slice(&pt_id)).unwrap();
+    let mut rec = c.begin();
+    rec.kv_write_batch(
+        &b_k,
+        0,
+        &b_v,
+        0,
+        &b_kv_cold,
+        0,
+        &b_pt_id,
+        0,
+        0,
+        (nkv * hd) as u32,
+        hd as u32,
+        n_tok as u32,
+    );
+    rec.finish_and_wait().unwrap();
+    let mut kv_cold_host = vec![0u8; n_pages * page_bytes];
+    c.download(&b_kv_cold, 0, &mut kv_cold_host).unwrap();
+
+    // Bank with 6 slots; 2 tokens needing 4 unique pages each (8 total > 6 slots).
+    let b_bank = mk(n_slots * page_words);
+    let b_pt = mk(n_pages);
+    let b_state = mk(4 + 2 * n_slots);
+    let misses_sb = c.create_shared_buffer(((1 + 2 * n_slots) * 4) as u64).unwrap();
+    let mut stage_sb = c.create_shared_buffer((n_slots * disk_stride_bytes) as u64).unwrap();
+    c.upload(&b_pt, 0, bytemuck::cast_slice(&vec![u32::MAX; n_pages])).unwrap();
+    c.upload(&b_state, 0, bytemuck::cast_slice(&vec![0u32; 4 + 2 * n_slots])).unwrap();
+
+    let top64 = 64usize;
+    let q2: Vec<f32> = (0..2 * nh * hd).map(|_| rng.f()).collect();
+    let b_q2 = mk(q2.len());
+    let b_o_ref = mk(q2.len());
+    let b_o_nvme = mk(q2.len());
+    let b_ids = mk(2 * top64);
+    let b_cnt = mk(2);
+    let mut ids = vec![0u32; 2 * top64];
+    let cnt = [4u32, 4u32];
+    // Token 0 picks pages 1, 2, 3, 4; token 1 picks pages 5, 6, 7, 8 -> 8 distinct pages > 6 slots!
+    for j in 0..4 {
+        ids[j] = ((j + 1) * 4) as u32;
+        ids[top64 + j] = ((j + 5) * 4) as u32;
+    }
+    c.upload(&b_q2, 0, bytemuck::cast_slice(&q2)).unwrap();
+    c.upload(&b_ids, 0, bytemuck::cast_slice(&ids)).unwrap();
+    c.upload(&b_cnt, 0, bytemuck::cast_slice(&cnt)).unwrap();
+
+    let pos0 = 352u32; // multiple of 16 -> tail block at pos0=352 (n_tail=1) -> page 22 too!
+    let scale = 1.0 / (hd as f32).sqrt();
+
+    // 1) Attempting both tokens at once with overflow_mode=1 MUST abort with u32::MAX and 0 mutations!
+    let mut rec = c.begin();
+    rec.rba_resolve_checked(
+        &b_ids,
+        &b_cnt,
+        &b_pt,
+        &b_state,
+        &misses_sb.buf,
+        pos0,
+        0,
+        2,
+        kpool as u32,
+        top64 as u32,
+        n_slots as u32,
+        n_pages as u32,
+        1,
+        0,
+        1,
+    );
+    rec.finish_and_wait().unwrap();
+    assert_eq!(misses_sb.word(0), u32::MAX, "overflow must signal u32::MAX");
+    let mut pt_check = vec![0u32; n_pages];
+    let mut st_check = vec![0u32; 4 + 2 * n_slots];
+    c.download(&b_pt, 0, bytemuck::cast_slice_mut(&mut pt_check)).unwrap();
+    c.download(&b_state, 0, bytemuck::cast_slice_mut(&mut st_check)).unwrap();
+    assert!(pt_check.iter().all(|&v| v == u32::MAX), "pt_vram must be untouched on abort");
+    assert!(st_check.iter().all(|&v| v == 0), "state must be untouched on abort");
+
+    // 2) Reference direct attn_sparse (batch=2, split-K allowed) vs split-on-overflow 1+1 with rba_admit_staged!
+    let mut rec = c.begin();
+    rec.attn_sparse(
+        &b_q2,
+        &b_kv_cold,
+        0,
+        &b_pt_id,
+        &b_ids,
+        &b_cnt,
+        &b_o_ref,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos0,
+        kpool as u32,
+        top64 as u32,
+        scale,
+        2,
+    );
+    rec.finish_and_wait().unwrap();
+
+    for sub in 0u32..2 {
+        let mut rec = c.begin();
+        rec.rba_resolve_checked(
+            &b_ids,
+            &b_cnt,
+            &b_pt,
+            &b_state,
+            &misses_sb.buf,
+            pos0 + sub,
+            sub,
+            1,
+            kpool as u32,
+            top64 as u32,
+            n_slots as u32,
+            n_pages as u32,
+            1,
+            0,
+            1,
+        );
+        rec.finish_and_wait().unwrap();
+        let nm = misses_sb.word(0);
+        assert_ne!(nm, u32::MAX, "single token (5 pages <= 6 slots) must fit");
+        let nm = nm as usize;
+        // Stage missed pages at 4K-aligned stride (mimicking direct-IO NVMe fetch).
+        {
+            let dst = stage_sb.bytes_mut();
+            for j in 0..nm {
+                let pg = misses_sb.word((1 + 2 * j) * 4) as usize;
+                dst[j * disk_stride_bytes..j * disk_stride_bytes + page_bytes]
+                    .copy_from_slice(&kv_cold_host[pg * page_bytes..(pg + 1) * page_bytes]);
+            }
+        }
+        let mut rec = c.begin();
+        // Test chunked base_j > 0 admission (chunks of 2 pages) to verify offset math too!
+        let mut off = 0u32;
+        while (off as usize) < nm {
+            let chunk = ((nm - off as usize).min(2)) as u32;
+            // Re-stage chunk at start of stage_sb when off > 0
+            if off > 0 {
+                let dst = stage_sb.bytes_mut();
+                for k in 0..chunk as usize {
+                    let pg = misses_sb.word((1 + 2 * (off as usize + k)) * 4) as usize;
+                    dst[k * disk_stride_bytes..k * disk_stride_bytes + page_bytes]
+                        .copy_from_slice(&kv_cold_host[pg * page_bytes..(pg + 1) * page_bytes]);
+                }
+            }
+            rec.rba_admit_staged(&misses_sb.buf, &stage_sb.buf, &b_bank, page_vec4, stride_vec4, off, chunk);
+            rec.finish_and_wait().unwrap();
+            rec = c.begin();
+            off += chunk;
+        }
+        rec.attn_sparse_slice(
+            &b_q2,
+            &b_bank,
+            0,
+            &b_pt,
+            &b_ids,
+            &b_cnt,
+            &b_o_nvme,
+            sub,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            pos0 + sub,
+            kpool as u32,
+            top64 as u32,
+            scale,
+            1,
+            true,
+        );
+        rec.finish_and_wait().unwrap();
+    }
+    let mut o_ref = vec![0f32; 2 * nh * hd];
+    let mut o_nvme = vec![0f32; 2 * nh * hd];
+    c.download(&b_o_ref, 0, bytemuck::cast_slice_mut(&mut o_ref)).unwrap();
+    c.download(&b_o_nvme, 0, bytemuck::cast_slice_mut(&mut o_nvme)).unwrap();
+    assert_eq!(o_ref, o_nvme, "Phase 2 staged RBA admit with 4K stride must be bit-exact");
+
+    // 3) Phase 2B staged-overflow mode (`overflow_mode = 2`): resolve ALL 9 unique pages into a 6-slot bank
+    //    (6 VRAM admits + 3 tagged `0x80000000 | k` overflow pages in `ov_sb`) in a SINGLE slice, verify
+    //    bit-exact `attn_sparse_rba_from` output vs direct `attn_sparse`, and verify `rba_clear_overflow`
+    //    restores all 3 tagged entries back to `u32::MAX` without touching the 6 resident VRAM slots!
+    c.upload(&b_pt, 0, bytemuck::cast_slice(&vec![u32::MAX; n_pages])).unwrap();
+    c.upload(&b_state, 0, bytemuck::cast_slice(&vec![0u32; 4 + 2 * n_slots])).unwrap();
+    let misses_ov = c.create_shared_buffer(((1 + 2 * 32) * 4) as u64).unwrap();
+    let mut ov_sb = c.create_shared_buffer((16 * page_bytes) as u64).unwrap();
+    let b_o_staged = mk(q2.len());
+
+    let mut rec = c.begin();
+    rec.rba_resolve_checked(
+        &b_ids,
+        &b_cnt,
+        &b_pt,
+        &b_state,
+        &misses_ov.buf,
+        pos0,
+        0,
+        2,
+        kpool as u32,
+        top64 as u32,
+        n_slots as u32,
+        n_pages as u32,
+        1,
+        0,
+        2,
+    );
+    rec.finish_and_wait().unwrap();
+    let total = misses_ov.word(0) as usize;
+    assert_eq!(total, 9, "expected 6 VRAM admits + 3 tagged overflow pages = 9 total");
+    let mut n_admit = 0usize;
+    let mut n_ov = 0usize;
+    {
+        let st_dst = stage_sb.bytes_mut();
+        let ov_dst = ov_sb.bytes_mut();
+        for j in 0..total {
+            let pg = misses_ov.word((1 + 2 * j) * 4) as usize;
+            let slot = misses_ov.word((2 + 2 * j) * 4);
+            if slot < 0x8000_0000 {
+                assert_eq!(n_ov, 0, "VRAM admits must precede tagged overflow entries");
+                st_dst[n_admit * disk_stride_bytes..n_admit * disk_stride_bytes + page_bytes]
+                    .copy_from_slice(&kv_cold_host[pg * page_bytes..(pg + 1) * page_bytes]);
+                n_admit += 1;
+            } else {
+                let k = (slot & 0x7FFF_FFFF) as usize;
+                assert_eq!(k, n_ov, "overflow stage indices must be dense 0..n_ov");
+                ov_dst[k * page_bytes..(k + 1) * page_bytes].copy_from_slice(&kv_cold_host[pg * page_bytes..(pg + 1) * page_bytes]);
+                n_ov += 1;
+            }
+        }
+    }
+    assert_eq!((n_admit, n_ov), (6, 3));
+
+    let mut rec = c.begin();
+    rec.rba_admit_staged(&misses_ov.buf, &stage_sb.buf, &b_bank, page_vec4, stride_vec4, 0, n_admit as u32);
+    rec.barrier();
+    rec.attn_sparse_rba_from(
+        &b_q2,
+        &b_bank,
+        &ov_sb.buf,
+        0,
+        &b_pt,
+        &b_ids,
+        &b_cnt,
+        &b_o_staged,
+        0,
+        nh as u32,
+        nkv as u32,
+        hd as u32,
+        pos0,
+        kpool as u32,
+        top64 as u32,
+        scale,
+        2,
+        true,
+    );
+    rec.barrier();
+    rec.rba_clear_overflow(&b_pt, &misses_ov.buf, n_admit as u32, n_ov as u32, n_pages as u32);
+    rec.finish_and_wait().unwrap();
+
+    let mut o_staged = vec![0f32; 2 * nh * hd];
+    c.download(&b_o_staged, 0, bytemuck::cast_slice_mut(&mut o_staged)).unwrap();
+    assert_eq!(
+        o_ref, o_staged,
+        "Phase 2B staged-overflow (VRAM + tagged GTT stage) must be bit-exact"
+    );
+
+    c.download(&b_pt, 0, bytemuck::cast_slice_mut(&mut pt_check)).unwrap();
+    let resident_cnt = pt_check.iter().filter(|&&v| v < 0x8000_0000).count();
+    let tagged_cnt = pt_check.iter().filter(|&&v| v >= 0x8000_0000 && v != u32::MAX).count();
+    assert_eq!(
+        resident_cnt, 6,
+        "all 6 admitted VRAM slots must remain mapped after rba_clear_overflow"
+    );
+    assert_eq!(
+        tagged_cnt, 0,
+        "zero tagged overflow entries may remain in pt_vram after rba_clear_overflow"
+    );
+}
+
 /// `idx_pool_ext` with ring-buffer wrap-around matches linear `idx_pool` bit-for-bit, and the
 /// packed FP16 variant (`idx_pool_f16` + `idx_score_f16`) matches FP32 within FP16 tolerance.
 #[test]

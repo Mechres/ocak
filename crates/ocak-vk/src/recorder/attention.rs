@@ -1199,6 +1199,53 @@ impl<'a> Recorder<'a> {
         );
     }
 
+    /// `attn_sparse` over a pure-VRAM RBA bank `kv_bank` (all required pages guaranteed resident,
+    /// e.g. Phase 2 NVMe with `abort_on_overflow` adaptive slicing). Reads `q`, `ids`, `cnt`, and `out`
+    /// starting at token row `row`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attn_sparse_slice(
+        &mut self,
+        q: &Buffer,
+        kv_bank: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        ids: &Buffer,
+        cnt: &Buffer,
+        out: &Buffer,
+        row: u32,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos0: u32,
+        kpool: u32,
+        top: u32,
+        scale: f32,
+        batch: u32,
+        allow_split: bool,
+    ) {
+        self.attn_sparse_impl(
+            q,
+            kv_bank,
+            None,
+            layer_kv_off,
+            page_table,
+            ids,
+            cnt,
+            out,
+            row,
+            row,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos0,
+            kpool,
+            top,
+            scale,
+            batch,
+            allow_split,
+        );
+    }
+
     /// `attn_sparse` over an RBA VRAM bank `kv_bank` with transparent fallback to `kv_cold` (Host GTT)
     /// for any page still marked `0xFFFFFFFF` in `page_table` (e.g. during sub-sliced prefill or
     /// `bt = 3..4` speculative verify). Reads `q`, `ids`, `cnt`, and `out` starting at token row `row`.

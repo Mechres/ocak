@@ -990,8 +990,8 @@ impl Pipelines {
                 5,
                 32,
             )?,
-            rba_resolve: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_resolve.spv")), "rba_resolve", 5, 36)?,
-            rba_admit: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_admit.spv")), "rba_admit", 3, 4)?,
+            rba_resolve: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_resolve.spv")), "rba_resolve", 5, 40)?,
+            rba_admit: bp(include_bytes!(concat!(env!("OUT_DIR"), "/rba_admit.spv")), "rba_admit", 3, 20)?,
             layernorm_rows_f16: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows_f16.spv")),
                 "layernorm_rows_f16",
