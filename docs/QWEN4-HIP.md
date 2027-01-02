@@ -1357,6 +1357,41 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
 - **Validation**: IQ4 `qwen4_hip_parity` `PARITY OK`; IQ3 `qwen4_hip_mtp_check` `maxdiff 0.0000`,
   45/60, `HIP MTP CHECK OK`.
 
+### `4bf5e5b` Opt-in 4-draft verify batches
+
+- Native Qwen4 HIP supports `OCAK_MTP_DRAFTS=4` (same opt-in cap as Vulkan; default stays 2
+  drafts / 0.65 EMA threshold after the PR #185 merge): `max_verify_drafts` returns 4 only for
+  env >= 4; verify staging/logits/hidden/argmax buffers and graph paths allow 2..=5 rows; batch-5
+  `qmv5_q8_0` / `qmv5_q5_k` / `qmv5_q6_k` + `qmv5_q6_k_sw8/16` kernels in `kernels.rs`; batch-5 GDN
+  snapshot path, decode attention split (`n_tokens <= 5`), indexer score split (`n_tokens <= 5`)
+  and dense GQA prefill threshold (`n_tokens > 5`).
+- `moe_cache_resolve` pending array grows 32 -> 128 and accepts up to 128 ids; the verify
+  cache-overlap path allows up to `MAX_IDS_LIMIT` ids with a dynamic miss-buffer slice. Only when
+  env >= 4, the expert cache target rises 35 -> 44 slots/layer (cap 1536 -> 2048 MiB), giving
+  >= 40 slots/layer for the 5-token (40-id) batch-5 overlap path: IQ4 12/28 VRAM/GTT layers,
+  45-46 slots; IQ3 23/17, 56 slots (with the slack fill below). Default keeps the 35-slot /
+  1536 MiB target and placement unchanged (IQ4 13/27, 38 slots; IQ3 24/16, 43-44 slots).
+- **Measured (graphed event profile, 512/128 and 6200/128; host busy, single runs)**:
+  - Default 2 drafts / 0.65: 512/128 total 1626.3 ms IQ4 (30x `verify_batch2` 569.9 ms + 22x
+    `verify_batch3` 478.4 ms) / 1639.7 ms IQ3 (541.9 + 475.2 ms), MTP 74/74. 6200/128 total
+    5665.3 ms IQ4 (702.2 + 588.3 ms) / 5855.3 ms IQ3 (652.3 + 558.5 ms), MTP 74/74.
+  - `OCAK_MTP_DRAFTS=4` (0.65 EMA): 512/128 total 1402.9 ms IQ4 (-13.7%; 19x `verify_batch5`
+    489.2 ms / 16x `verify_batch2` 318.8 ms) / 1463.9 ms IQ3 (-10.7%; 528.1 + 302.1 ms), MTP
+    92/92. 6200/128 total 5373.2 ms IQ4 (-5.2%; 595.3 + 387.4 ms) / 5614.3 ms IQ3 (-4.1%;
+    592.7 + 356.2 ms), MTP 92/92.
+  - `OCAK_MTP_DRAFTS=4` + `OCAK_MTP_EMA_THRESH=0.5`: 512/128 total **1340.9 ms** IQ4 (-17.6%;
+    25x `verify_batch5` 698.8 ms, draft 159.5 ms / 101 calls) / **1395.6 ms** IQ3 (-14.9%;
+    729.5 + 157.2 ms), MTP 101/101. 6200/128 total **5257.2 ms** IQ4 (-7.2%; `verify_batch5`
+    832.9 ms, 33.3 ms/call) / **5518.1 ms** IQ3 (-5.8%; 811.8 + draft 166.1 ms), MTP 101/101.
+- **Default stays 2 drafts / 0.65** (PR #185 merge; maintainer real-prompt tests: 3 drafts not
+  faster on Vulkan and equal/slower on HIP, JSON edit 70 -> 60 tok/s). Pre-merge 3-vs-4 draft
+  sky-blue test: 4 drafts 37/90 (41%) accepted, 42.6 tok/s, 1549.7 ms; 3 drafts 33/51 (65%),
+  56.5 tok/s, 1168.8 ms.
+- **Validation**: qmv bitwise tests extended to batch 5; `qwen4_hip_mtp_check` verifies 5 rows
+  against sequential decode (`maxdiff 0.0000`) under `OCAK_MTP_DRAFTS=4`, plus rollback; IQ3 + IQ4
+  parity `PARITY OK` for default and env 4; fmt / clippy-1.97 / no-default clean; `ocak-hip` 67/9;
+  `ocak-engine` 287/55.
+
 ### Verification and current status
 
 - Gates at `c38d291` (PR #185): fmt / `cargo +1.97.0 clippy` / no-default clean; `ocak-hip` 66
@@ -1376,6 +1411,7 @@ PR #165 merged upstream as `c660f83`; local `qwen4-hip` was fast-forwarded to `o
   (4-row blocks `bc70bbc`) 217 ms + `qmvid_q8_q4_k` 115 ms (~250 GB/s), `qmv2/3_q5_k` 105 ms,
   `qmv1_q6_k` output head 86 ms (bandwidth ceiling), HC ops ~170 ms (mostly tiny-op inflation),
   q6_k hc_up 157 -> 60 ms with `3416eac`. No dedup port, no row-tiled dense qmv.
-- **Next targets**: monitor PR #185 (validation passed); decode verify gap now ~25 ms (batch4
-  ~27.3 ms/call); sparse remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled
-  variant tried and reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
+- **Next targets**: merge PR #185, then rebase/push the follow-up (`2166c93` opt-in 4-draft verify);
+  default decode verify gap ~25 ms (batch4 ~27.3 ms/call; 4 drafts opt-in via `OCAK_MTP_DRAFTS=4`);
+  sparse remainder 542 vs VK 461 ms (blocked on GQA8 177 VGPR; split-attend tiled variant tried and
+  reverted); DeltaNet ~1.05x VK (leave); Q4_K gap ~27 ms (low upside).
